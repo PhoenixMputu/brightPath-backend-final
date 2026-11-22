@@ -14,7 +14,14 @@ import { REDIS_CLIENT } from './redis.constants.js';
 import { RedisHealthIndicator } from './redis.health.js';
 import { RedisThrottlerStorage } from './redis-throttler.storage.js';
 
-const CONNECT_TIMEOUT_MS = 5_000;
+/**
+ * How long one connection attempt may take, and how long startup waits for
+ * the first one. A TLS connection to a distant managed Redis can take several
+ * seconds on a slow link (3.6 to 7.3 s measured against Upstash), which a
+ * 5 s timeout kept failing. Commands still fail fast: see
+ * enableOfflineQueue and maxRetriesPerRequest below.
+ */
+const CONNECT_TIMEOUT_MS = 15_000;
 
 function waitForReady(client: Redis, timeoutMs: number): Promise<boolean> {
   if (client.status === 'ready') return Promise.resolve(true);
