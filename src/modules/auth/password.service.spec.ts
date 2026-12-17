@@ -19,4 +19,13 @@ describe('PasswordService', () => {
     ]);
     expect(a).not.toBe(b);
   });
+
+  it('does the hashing work of a real check for an unknown account, and always fails', async () => {
+    const verify = vi.spyOn(service, 'hash');
+
+    await expect(service.verifyNothing('Str0ngPassword')).resolves.toBe(false);
+    await expect(service.verifyNothing('other')).resolves.toBe(false);
+    // The dummy hash is computed once, then reused.
+    expect(verify).toHaveBeenCalledOnce();
+  });
 });

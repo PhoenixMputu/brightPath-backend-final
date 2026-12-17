@@ -1,11 +1,13 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   HttpException,
   HttpStatus,
   Injectable,
   Logger,
   ServiceUnavailableException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import { UserStatus } from '../../generated/prisma/enums.js';
@@ -16,15 +18,17 @@ import {
 } from '../../integrations/resend/email.service.js';
 import { UserDto } from '../users/dto/user.dto.js';
 import { UsersService } from '../users/users.service.js';
+import { LoginDto } from './dto/login.dto.js';
 import { RegisterDto } from './dto/register.dto.js';
 import { ResendVerificationCodeDto } from './dto/resend-verification-code.dto.js';
 import { VerifyEmailDto } from './dto/verify-email.dto.js';
-import { OtpService } from './otp.service.js';
+import { VerifyLoginDto } from './dto/verify-login.dto.js';
+import { type OtpCheck, OtpService } from './otp.service.js';
 import { PasswordService } from './password.service.js';
 import { refreshTokenInvalid } from './refresh-token-invalid.js';
 import type { RefreshSession } from './strategies/jwt-refresh.strategy.js';
 import { type AuthTokens, TokenService } from './token.service.js';
-import { verificationEmail } from './verification-email.js';
+import { loginCodeEmail, verificationEmail } from './verification-email.js';
 
 /** A user signed in by a new session. */
 export interface AuthenticatedUser {
@@ -86,28 +90,14 @@ export class AuthService {
     if (!user || user.status !== UserStatus.INACTIVE) return;
 
     // A locked user cannot use a new code anyway: do not email one.
-    if (await this.otpService.isLocked(user.id)) throw verificationLocked();
+    if (await this.otpService.isLocked('registration', user.id))
+      throw verificationLocked();
 
-    if (!(await this.otpService.tryStartCooldown(user.id))) {
-      throw new HttpException(
-        {
-          statusCode: 429,
-          code: 'OTP_RESEND_TOO_SOON',
-          message: 'A code was sent recently, please wait before asking again',
-        },
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
+    if (!(await this.otpService.tryStartCooldown('registration', user.id))) {
+      throw resendTooSoon();
     }
-
-    if (!(await this.otpService.tryCountResend(user.id))) {
-      throw new HttpException(
-        {
-          statusCode: 429,
-          code: 'OTP_RESEND_LIMIT_REACHED',
-          message: 'Too many codes requested, please try again later',
-        },
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
+    if (!(await this.otpService.tryCountResend('registration', user.id))) {
+      throw resendLimitReached();
     }
 
     try {
@@ -120,7 +110,9 @@ export class AuthService {
         'Verification code resend failed',
       );
       // The previous code may already be replaced: let the user retry now.
-      await this.otpService.clearCooldown(user.id).catch(() => undefined);
+      await this.otpService
+        .clearCooldown('registration', user.id)
+        .catch(() => undefined);
       throw emailNotSent();
     }
   }
@@ -140,30 +132,98 @@ export class AuthService {
       });
     }
 
-    const check = await this.otpService.verify(user.id, dto.code);
-    switch (check) {
-      case 'valid':
-        return this.activateAndSignIn(user.id);
-      case 'invalid':
-        throw invalidCode();
-      case 'expired':
-        throw new BadRequestException({
-          statusCode: 400,
-          code: 'OTP_EXPIRED',
-          message: 'Verification code has expired, request a new one',
-        });
-      case 'too_many_attempts':
-        throw new HttpException(
-          {
-            statusCode: 429,
-            code: 'OTP_TOO_MANY_ATTEMPTS',
-            message: 'Too many attempts, request a new code',
-          },
-          HttpStatus.TOO_MANY_REQUESTS,
-        );
-      case 'locked':
-        throw verificationLocked();
+    const check = await this.otpService.verify(
+      'registration',
+      user.id,
+      dto.code,
+    );
+    if (check !== 'valid') throw otpRejected(check);
+    return this.activateAndSignIn(user.id);
+  }
+
+  /**
+   * First sign-in step: checks the password, then emails a sign-in code. No
+   * session is opened here; the code is exchanged for one by verifyLogin.
+   *
+   * An unknown email costs the same hashing work and gets the same 401 as a
+   * wrong password, so the endpoint does not reveal which accounts exist.
+   * EMAIL_NOT_VERIFIED is only answered after a right password.
+   */
+  async login(dto: LoginDto): Promise<void> {
+    const credentials = await this.usersService.findCredentialsByEmail(
+      dto.email,
+    );
+    const valid = credentials
+      ? await this.passwordService.verify(
+          credentials.passwordHash,
+          dto.password,
+        )
+      : await this.passwordService.verifyNothing(dto.password);
+    if (!credentials || !valid) throw invalidCredentials();
+    if (credentials.status !== UserStatus.ACTIVE) throw emailNotVerified();
+
+    const userId = credentials.id;
+    // A locked user cannot use a new code anyway: do not email one.
+    if (await this.otpService.isLocked('login', userId)) {
+      throw verificationLocked();
     }
+    if (!(await this.otpService.tryStartCooldown('login', userId))) {
+      throw resendTooSoon();
+    }
+    if (!(await this.otpService.tryCountResend('login', userId))) {
+      throw resendLimitReached();
+    }
+
+    try {
+      const code = await this.otpService.issue('login', userId);
+      await this.emailService.send({
+        to: credentials.email,
+        ...loginCodeEmail(credentials.firstName, code),
+        // Each sign-in is a distinct email: Resend answers 409 when a key is
+        // reused with another body.
+        idempotencyKey: `login-otp/${userId}/${randomUUID()}`,
+      });
+    } catch (err) {
+      this.logger.warn(
+        { err: errorSummary(err), userId },
+        'Sign-in code not sent',
+      );
+      // Let the user retry at once.
+      await this.otpService
+        .clearCooldown('login', userId)
+        .catch(() => undefined);
+      throw loginCodeNotSent();
+    }
+    this.logger.log({ userId }, 'Sign-in code sent');
+  }
+
+  /**
+   * Second sign-in step: exchanges the emailed code for a new session. An
+   * unknown or inactive account gets the same answer as a wrong code.
+   */
+  async verifyLogin(dto: VerifyLoginDto): Promise<AuthenticatedUser> {
+    const user = await this.usersService.findByEmail(dto.email);
+    if (!user || user.status !== UserStatus.ACTIVE) throw invalidCode();
+
+    const check = await this.otpService.verify('login', user.id, dto.code);
+    if (check !== 'valid') throw otpRejected(check);
+
+    let tokens: AuthTokens;
+    try {
+      tokens = await this.tokenService.issue(user.id);
+    } catch (err) {
+      this.logger.warn(
+        { err: errorSummary(err), userId: user.id },
+        'Session could not be opened',
+      );
+      // The code is already consumed: tell the client to ask for a new one.
+      throw sessionNotOpened();
+    }
+    this.logger.log(
+      { userId: user.id, sessionId: tokens.sessionId },
+      'User signed in',
+    );
+    return { user, tokens };
   }
 
   /**
@@ -249,7 +309,7 @@ export class AuthService {
   }
 
   private async sendCode(user: UserDto, idempotencyKey: string): Promise<void> {
-    const code = await this.otpService.issue(user.id);
+    const code = await this.otpService.issue('registration', user.id);
     await this.emailService.send({
       to: user.email,
       ...verificationEmail(user.firstName, code),
@@ -263,7 +323,7 @@ export class AuthService {
       { err: errorSummary(cause), userId },
       'Registration rolled back',
     );
-    await this.otpService.revoke(userId).catch(() => undefined);
+    await this.otpService.revoke('registration', userId).catch(() => undefined);
     await this.usersService.delete(userId).catch((err: unknown) => {
       this.logger.error(
         { err: errorSummary(err), userId },
@@ -281,14 +341,76 @@ function invalidCode(): BadRequestException {
   });
 }
 
-function verificationLocked(): HttpException {
+/** The error for every OTP check other than 'valid'. */
+function otpRejected(check: Exclude<OtpCheck, 'valid'>): HttpException {
+  switch (check) {
+    case 'invalid':
+      return invalidCode();
+    case 'expired':
+      return new BadRequestException({
+        statusCode: 400,
+        code: 'OTP_EXPIRED',
+        message: 'Verification code has expired, request a new one',
+      });
+    case 'too_many_attempts':
+      return tooManyRequests(
+        'OTP_TOO_MANY_ATTEMPTS',
+        'Too many attempts, request a new code',
+      );
+    case 'locked':
+      return verificationLocked();
+  }
+}
+
+function tooManyRequests(code: string, message: string): HttpException {
   return new HttpException(
-    {
-      statusCode: 429,
-      code: 'OTP_VERIFICATION_LOCKED',
-      message: 'Too many failed attempts, please try again later',
-    },
+    { statusCode: 429, code, message },
     HttpStatus.TOO_MANY_REQUESTS,
+  );
+}
+
+function resendTooSoon(): HttpException {
+  return tooManyRequests(
+    'OTP_RESEND_TOO_SOON',
+    'A code was sent recently, please wait before asking again',
+  );
+}
+
+function resendLimitReached(): HttpException {
+  return tooManyRequests(
+    'OTP_RESEND_LIMIT_REACHED',
+    'Too many codes requested, please try again later',
+  );
+}
+
+function invalidCredentials(): UnauthorizedException {
+  return new UnauthorizedException({
+    statusCode: 401,
+    code: 'INVALID_CREDENTIALS',
+    message: 'Email or password is incorrect',
+  });
+}
+
+function emailNotVerified(): ForbiddenException {
+  return new ForbiddenException({
+    statusCode: 403,
+    code: 'EMAIL_NOT_VERIFIED',
+    message: 'Verify your email before signing in',
+  });
+}
+
+function loginCodeNotSent(): ServiceUnavailableException {
+  return new ServiceUnavailableException({
+    statusCode: 503,
+    code: 'LOGIN_CODE_NOT_SENT',
+    message: 'Sign-in code could not be sent, please try again',
+  });
+}
+
+function verificationLocked(): HttpException {
+  return tooManyRequests(
+    'OTP_VERIFICATION_LOCKED',
+    'Too many failed attempts, please try again later',
   );
 }
 

@@ -13,6 +13,8 @@ import request from 'supertest';
 import { configureApp } from '../../app.setup.js';
 import {
   AuthController,
+  LOGIN_CODE_SENT_MESSAGE,
+  LOGIN_SUCCESS_MESSAGE,
   REFRESH_SUCCESS_MESSAGE,
   REGISTER_SUCCESS_MESSAGE,
   RESEND_CODE_MESSAGE,
@@ -28,6 +30,8 @@ describe('AuthController', () => {
     register: vi.fn(),
     verifyEmail: vi.fn(),
     resendVerificationCode: vi.fn(),
+    login: vi.fn(),
+    verifyLogin: vi.fn(),
     refresh: vi.fn(),
   };
   const refreshSession = {
@@ -284,6 +288,125 @@ describe('AuthController', () => {
       authService.verifyEmail.mockRejectedValue(new BadRequestException(body));
 
       await verify(validBody).expect(400).expect(body);
+    });
+  });
+
+  describe('POST /auth/login', () => {
+    const login = (body: object) =>
+      request(app.getHttpServer()).post('/api/v1/auth/login').send(body);
+    const validBody = { email: profile.email, password: 'Str0ngPassword' };
+
+    it('sends a sign-in code and answers 200 without setting any cookie', async () => {
+      authService.login.mockResolvedValue(undefined);
+
+      const res = await login(validBody)
+        .expect(200)
+        .expect({ message: LOGIN_CODE_SENT_MESSAGE });
+      expect(res.headers['set-cookie']).toBeUndefined();
+      expect(authService.login).toHaveBeenCalledWith(validBody);
+    });
+
+    it('normalizes the email but keeps the password as submitted', async () => {
+      authService.login.mockResolvedValue(undefined);
+
+      await login({
+        email: ' Victory.DEO@Example.com ',
+        password: ' Str0ngPassword ',
+      }).expect(200);
+      expect(authService.login).toHaveBeenCalledWith({
+        email: profile.email,
+        password: ' Str0ngPassword ',
+      });
+    });
+
+    it('accepts a password that predates the strength rules', async () => {
+      authService.login.mockResolvedValue(undefined);
+      await login({ ...validBody, password: 'weak' }).expect(200);
+    });
+
+    it.each([
+      ['missing password', { email: profile.email }],
+      ['empty password', { ...validBody, password: '' }],
+      ['too long password', { ...validBody, password: 'x'.repeat(129) }],
+      ['numeric password', { ...validBody, password: 12345678 }],
+      ['invalid email', { ...validBody, email: 'nope' }],
+      ['unknown field', { ...validBody, remember: true }],
+    ])('rejects %s with 400', async (_label, body) => {
+      await login(body).expect(400);
+      expect(authService.login).not.toHaveBeenCalled();
+    });
+
+    it('returns the 401 body produced by the service', async () => {
+      const body = {
+        statusCode: 401,
+        code: 'INVALID_CREDENTIALS',
+        message: 'Email or password is incorrect',
+      };
+      authService.login.mockRejectedValue(new UnauthorizedException(body));
+
+      await login(validBody).expect(401).expect(body);
+    });
+  });
+
+  describe('POST /auth/verify-login', () => {
+    const verify = (body: object) =>
+      request(app.getHttpServer()).post('/api/v1/auth/verify-login').send(body);
+    const validBody = { email: profile.email, code: '042137' };
+    const user = {
+      id: '019a7d2e-4b1c-7a3f-9e2d-1c5b8a6f4e3d',
+      ...profile,
+      status: 'ACTIVE',
+      createdAt: '2026-11-13T15:00:00.000Z',
+    };
+    const tokens = {
+      sessionId: 's-1',
+      accessToken: 'access.jwt.value',
+      refreshToken: 'refresh.jwt.value',
+      accessTtlSeconds: 900,
+      refreshTtlSeconds: 604_800,
+    };
+
+    it('signs the user in with httpOnly cookies, never tokens in the body', async () => {
+      authService.verifyLogin.mockResolvedValue({ user, tokens });
+
+      const res = await verify(validBody)
+        .expect(200)
+        .expect({ message: LOGIN_SUCCESS_MESSAGE, data: user });
+      const cookies = ([] as string[]).concat(res.headers['set-cookie'] ?? []);
+      expect(cookies).toEqual([
+        expect.stringMatching(
+          /^access_token=access\.jwt\.value; .*HttpOnly; Secure; SameSite=Strict$/,
+        ),
+        expect.stringMatching(
+          /^refresh_token=refresh\.jwt\.value; .*Path=\/api\/v1\/auth; .*HttpOnly; Secure; SameSite=Strict$/,
+        ),
+      ]);
+      expect(res.headers['cache-control']).toBe('no-store');
+      expect(res.text).not.toContain(tokens.accessToken);
+      expect(res.text).not.toContain(tokens.refreshToken);
+    });
+
+    it('sets no cookie when the code is refused', async () => {
+      authService.verifyLogin.mockRejectedValue(
+        new BadRequestException({
+          statusCode: 400,
+          code: 'OTP_INVALID',
+          message: 'Verification code is invalid',
+        }),
+      );
+
+      const res = await verify(validBody).expect(400);
+      expect(res.headers['set-cookie']).toBeUndefined();
+    });
+
+    it.each([
+      ['missing code', { email: profile.email }],
+      ['code too short', { ...validBody, code: '12345' }],
+      ['code with letters', { ...validBody, code: '12a456' }],
+      ['invalid email', { ...validBody, email: 'nope' }],
+    ])('rejects %s with 400', async (_label, body) => {
+      await verify(body).expect(400);
+      expect(authService.verifyLogin).not.toHaveBeenCalled();
     });
   });
 

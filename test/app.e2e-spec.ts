@@ -86,7 +86,11 @@ function fakeRedis() {
     off: vi.fn(),
     ping: vi.fn().mockResolvedValue('PONG'),
     get: vi.fn((key: string) => Promise.resolve(store.get(key) ?? null)),
-    set: vi.fn((key: string, value: string) => {
+    set: vi.fn((key: string, value: string, ...options: unknown[]) => {
+      // SET ... NX writes only when the key is missing, like Redis.
+      if (options.includes('NX') && store.has(key)) {
+        return Promise.resolve(null);
+      }
       store.set(key, value);
       return Promise.resolve('OK');
     }),
@@ -514,6 +518,81 @@ describe('Email verification (e2e)', () => {
       ? req.set('Cookie', `refresh_token=${refreshToken}`)
       : req;
   };
+
+  it('signs a verified user in with the password, then the emailed code', async () => {
+    await signUp();
+    const credentials = { email: profile.email, password: profile.password };
+
+    const wrong = await post('login', {
+      ...credentials,
+      password: 'Wr0ngPassword',
+    }).expect(401);
+    const unknown = await post('login', {
+      ...credentials,
+      email: 'nobody@example.com',
+    }).expect(401);
+    // Same answer, so the endpoint does not reveal which accounts exist.
+    expect(unknown.body).toEqual(wrong.body);
+    expect(wrong.body.code).toBe('INVALID_CREDENTIALS');
+
+    const emailsBefore = sentEmails.length;
+    const sent = await post('login', {
+      ...credentials,
+      email: ' Victory.DEO@Example.com ',
+    }).expect(200);
+    expect(sent.body).toEqual({
+      message: 'A sign-in code has been sent by email.',
+    });
+    expect(sent.headers['set-cookie']).toBeUndefined();
+    expect(sentEmails).toHaveLength(emailsBefore + 1);
+    expect(sentEmails.at(-1)?.to).toBe(profile.email);
+    const code = lastCode();
+
+    // A second code within the cooldown is refused.
+    const tooSoon = await post('login', credentials).expect(429);
+    expect(tooSoon.body.code).toBe('OTP_RESEND_TOO_SOON');
+
+    const res = await post('verify-login', {
+      email: profile.email,
+      code,
+    }).expect(200);
+    expect(res.body).toMatchObject({
+      message: 'Signed in successfully.',
+      data: { email: profile.email, status: 'ACTIVE' },
+    });
+    expect(res.body.data).not.toHaveProperty('passwordHash');
+    const { access_token: access } = cookiesOf(res);
+    await request(app.getHttpServer())
+      .get('/api/v1/users/me')
+      .set('Cookie', `access_token=${access.value}`)
+      .expect(200);
+
+    // The code is single-use.
+    const reused = await post('verify-login', {
+      email: profile.email,
+      code,
+    }).expect(400);
+    expect(reused.body.code).toBe('OTP_EXPIRED');
+    expect(reused.headers['set-cookie']).toBeUndefined();
+  });
+
+  it('refuses to sign in before the email is verified, and keeps the codes apart', async () => {
+    await post('register', profile).expect(201);
+    const registrationCode = lastCode();
+
+    const res = await post('login', {
+      email: profile.email,
+      password: profile.password,
+    }).expect(403);
+    expect(res.body.code).toBe('EMAIL_NOT_VERIFIED');
+
+    // A registration code cannot open a session through verify-login.
+    const rejected = await post('verify-login', {
+      email: profile.email,
+      code: registrationCode,
+    }).expect(400);
+    expect(rejected.body.code).toBe('OTP_INVALID');
+  });
 
   it('answers 400 EMAIL_UNDELIVERABLE and keeps no user when the address is refused', async () => {
     const send = app.get(EmailService).send as ReturnType<typeof vi.fn>;

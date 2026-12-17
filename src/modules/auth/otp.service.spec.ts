@@ -50,7 +50,7 @@ describe('OtpService', () => {
 
   describe('issue', () => {
     it('returns a 6-digit code, stores only its hash with a TTL and resets attempts', async () => {
-      const code = await service.issue('u-1');
+      const code = await service.issue('registration', 'u-1');
 
       expect(code).toMatch(/^\d{6}$/);
       expect(tx.set).toHaveBeenCalledWith(
@@ -74,14 +74,14 @@ describe('OtpService', () => {
     it('generates a different code each time', async () => {
       const codes = new Set(
         await Promise.all(
-          Array.from({ length: 5 }, () => service.issue('u-1')),
+          Array.from({ length: 5 }, () => service.issue('registration', 'u-1')),
         ),
       );
       expect(codes.size).toBeGreaterThan(1);
     });
 
     it('does not reset the daily attempts, so a new code buys no extra guesses', async () => {
-      await service.issue('u-1');
+      await service.issue('registration', 'u-1');
 
       const touched = [
         ...tx.del.mock.calls,
@@ -95,7 +95,9 @@ describe('OtpService', () => {
 
     it('fails when Redis cannot store the code', async () => {
       tx.exec.mockRejectedValue(new Error('ECONNREFUSED'));
-      await expect(service.issue('u-1')).rejects.toThrow('ECONNREFUSED');
+      await expect(service.issue('registration', 'u-1')).rejects.toThrow(
+        'ECONNREFUSED',
+      );
     });
   });
 
@@ -109,7 +111,9 @@ describe('OtpService', () => {
       redis.get.mockResolvedValue(hash);
       attempt(1);
 
-      await expect(service.verify('u-1', '042137')).resolves.toBe('valid');
+      await expect(
+        service.verify('registration', 'u-1', '042137'),
+      ).resolves.toBe('valid');
       expect(redis.get).toHaveBeenCalledWith(KEY);
       expect(redis.del).toHaveBeenCalledWith(KEY);
       expect(redis.del).toHaveBeenCalledWith(ATTEMPTS_KEY);
@@ -121,14 +125,16 @@ describe('OtpService', () => {
       // The other request deleted the code between our check and our DEL.
       redis.del.mockResolvedValueOnce(0);
 
-      await expect(service.verify('u-1', '042137')).resolves.toBe('expired');
+      await expect(
+        service.verify('registration', 'u-1', '042137'),
+      ).resolves.toBe('expired');
     });
 
     it('counts the attempt with a TTL that is not extended', async () => {
       redis.get.mockResolvedValue(hash);
       attempt(1);
 
-      await service.verify('u-1', '042137');
+      await service.verify('registration', 'u-1', '042137');
       expect(tx.incr).toHaveBeenCalledWith(ATTEMPTS_KEY);
       expect(tx.expire).toHaveBeenCalledWith(
         ATTEMPTS_KEY,
@@ -141,14 +147,18 @@ describe('OtpService', () => {
       redis.get.mockResolvedValue(hash);
       attempt(OTP_MAX_ATTEMPTS);
 
-      await expect(service.verify('u-1', '000000')).resolves.toBe('invalid');
+      await expect(
+        service.verify('registration', 'u-1', '000000'),
+      ).resolves.toBe('invalid');
       expect(redis.del).not.toHaveBeenCalled();
     });
 
     it('reports a missing code as expired without counting an attempt', async () => {
       redis.get.mockResolvedValue(null);
 
-      await expect(service.verify('u-1', '042137')).resolves.toBe('expired');
+      await expect(
+        service.verify('registration', 'u-1', '042137'),
+      ).resolves.toBe('expired');
       expect(redis.multi).not.toHaveBeenCalled();
     });
 
@@ -156,9 +166,9 @@ describe('OtpService', () => {
       redis.get.mockResolvedValue(hash);
       attempt(OTP_MAX_ATTEMPTS + 1);
 
-      await expect(service.verify('u-1', '042137')).resolves.toBe(
-        'too_many_attempts',
-      );
+      await expect(
+        service.verify('registration', 'u-1', '042137'),
+      ).resolves.toBe('too_many_attempts');
       expect(redis.del).toHaveBeenCalledWith(KEY, ATTEMPTS_KEY);
     });
 
@@ -166,7 +176,9 @@ describe('OtpService', () => {
       redis.get.mockResolvedValue(hash);
       tx.exec.mockResolvedValue(null);
 
-      await expect(service.verify('u-1', '042137')).resolves.toBe('locked');
+      await expect(
+        service.verify('registration', 'u-1', '042137'),
+      ).resolves.toBe('locked');
       expect(redis.del).toHaveBeenCalledWith(KEY, ATTEMPTS_KEY);
     });
 
@@ -174,7 +186,7 @@ describe('OtpService', () => {
       redis.get.mockResolvedValue(hash);
       attempt(1);
 
-      await service.verify('u-1', '042137');
+      await service.verify('registration', 'u-1', '042137');
       expect(tx.incr).toHaveBeenCalledWith(DAILY_KEY);
       expect(tx.expire).toHaveBeenCalledWith(
         DAILY_KEY,
@@ -187,20 +199,24 @@ describe('OtpService', () => {
       redis.get.mockResolvedValue(hash);
       attempt(1, OTP_DAILY_MAX_ATTEMPTS);
 
-      await expect(service.verify('u-1', '042137')).resolves.toBe('valid');
+      await expect(
+        service.verify('registration', 'u-1', '042137'),
+      ).resolves.toBe('valid');
     });
 
     it('locks the user past the daily budget, even on a fresh code with a right guess', async () => {
       redis.get.mockResolvedValue(hash);
       attempt(1, OTP_DAILY_MAX_ATTEMPTS + 1);
 
-      await expect(service.verify('u-1', '042137')).resolves.toBe('locked');
+      await expect(
+        service.verify('registration', 'u-1', '042137'),
+      ).resolves.toBe('locked');
       expect(redis.del).toHaveBeenCalledWith(KEY, ATTEMPTS_KEY);
     });
   });
 
   it('revokes a code and its attempts, but keeps the daily budget', async () => {
-    await service.revoke('u-1');
+    await service.revoke('registration', 'u-1');
     expect(redis.del).toHaveBeenCalledOnce();
     expect(redis.del).toHaveBeenCalledWith(KEY, ATTEMPTS_KEY);
   });
@@ -213,7 +229,9 @@ describe('OtpService', () => {
     ])('with %s daily attempts is %s', async (stored, expected) => {
       redis.get.mockResolvedValue(stored);
 
-      await expect(service.isLocked('u-1')).resolves.toBe(expected);
+      await expect(service.isLocked('registration', 'u-1')).resolves.toBe(
+        expected,
+      );
       expect(redis.get).toHaveBeenCalledWith(DAILY_KEY);
     });
   });
@@ -228,7 +246,9 @@ describe('OtpService', () => {
     it('counts resends in a fixed one-hour window', async () => {
       count(1);
 
-      await expect(service.tryCountResend('u-1')).resolves.toBe(true);
+      await expect(service.tryCountResend('registration', 'u-1')).resolves.toBe(
+        true,
+      );
       expect(tx.incr).toHaveBeenCalledWith(RESENDS_KEY);
       expect(tx.expire).toHaveBeenCalledWith(
         RESENDS_KEY,
@@ -239,15 +259,21 @@ describe('OtpService', () => {
 
     it('allows exactly OTP_MAX_RESENDS per window', async () => {
       count(OTP_MAX_RESENDS);
-      await expect(service.tryCountResend('u-1')).resolves.toBe(true);
+      await expect(service.tryCountResend('registration', 'u-1')).resolves.toBe(
+        true,
+      );
 
       count(OTP_MAX_RESENDS + 1);
-      await expect(service.tryCountResend('u-1')).resolves.toBe(false);
+      await expect(service.tryCountResend('registration', 'u-1')).resolves.toBe(
+        false,
+      );
     });
 
     it('fails closed when the counter cannot be read', async () => {
       tx.exec.mockResolvedValue(null);
-      await expect(service.tryCountResend('u-1')).resolves.toBe(false);
+      await expect(service.tryCountResend('registration', 'u-1')).resolves.toBe(
+        false,
+      );
     });
   });
 
@@ -255,7 +281,9 @@ describe('OtpService', () => {
     it('is claimed atomically with SET NX and a TTL', async () => {
       redis.set.mockResolvedValue('OK');
 
-      await expect(service.tryStartCooldown('u-1')).resolves.toBe(true);
+      await expect(
+        service.tryStartCooldown('registration', 'u-1'),
+      ).resolves.toBe(true);
       expect(redis.set).toHaveBeenCalledWith(
         COOLDOWN_KEY,
         '1',
@@ -267,12 +295,52 @@ describe('OtpService', () => {
 
     it('cannot be claimed while it runs', async () => {
       redis.set.mockResolvedValue(null);
-      await expect(service.tryStartCooldown('u-1')).resolves.toBe(false);
+      await expect(
+        service.tryStartCooldown('registration', 'u-1'),
+      ).resolves.toBe(false);
     });
 
     it('can be cleared', async () => {
-      await service.clearCooldown('u-1');
+      await service.clearCooldown('registration', 'u-1');
       expect(redis.del).toHaveBeenCalledWith(COOLDOWN_KEY);
+    });
+  });
+
+  describe('login purpose', () => {
+    it('keeps sign-in codes apart from registration codes', async () => {
+      await service.issue('login', 'u-1');
+
+      expect(tx.set).toHaveBeenCalledWith(
+        'brightpath:auth:login-otp:u-1',
+        expect.stringMatching(/^\$argon2id\$/),
+        'EX',
+        OTP_TTL_SECONDS,
+      );
+      expect(tx.del).toHaveBeenCalledWith(
+        'brightpath:auth:login-otp-attempts:u-1',
+      );
+      expect(tx.set).toHaveBeenCalledWith(
+        'brightpath:auth:login-otp-cooldown:u-1',
+        '1',
+        'EX',
+        OTP_RESEND_COOLDOWN_SECONDS,
+      );
+      const touched = [...tx.set.mock.calls, ...tx.del.mock.calls].flat();
+      expect(touched).not.toContain(KEY);
+    });
+
+    it('checks a sign-in code against its own key and budget', async () => {
+      redis.get.mockResolvedValue(null);
+      await expect(service.verify('login', 'u-1', '042137')).resolves.toBe(
+        'expired',
+      );
+      expect(redis.get).toHaveBeenCalledWith('brightpath:auth:login-otp:u-1');
+
+      redis.get.mockResolvedValue(String(OTP_DAILY_MAX_ATTEMPTS));
+      await expect(service.isLocked('login', 'u-1')).resolves.toBe(true);
+      expect(redis.get).toHaveBeenLastCalledWith(
+        'brightpath:auth:login-otp-daily-attempts:u-1',
+      );
     });
   });
 });

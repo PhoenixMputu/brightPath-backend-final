@@ -24,28 +24,43 @@ export const OTP_RESEND_WINDOW_SECONDS = 60 * 60;
 export type OtpCheck =
   'valid' | 'invalid' | 'expired' | 'too_many_attempts' | 'locked';
 
-export function otpKey(userId: string): string {
-  return redisKey('auth', 'otp', userId);
+/**
+ * What a code is for. Each purpose has its own code, attempts, cooldown and
+ * limits, so a sign-in code can never verify an email, and the reverse.
+ */
+export type OtpPurpose = 'registration' | 'login';
+
+/** Key prefix per purpose. Registration keeps the original key names. */
+const KEY_PREFIX: Record<OtpPurpose, string> = {
+  registration: 'otp',
+  login: 'login-otp',
+};
+
+export function otpKey(purpose: OtpPurpose, userId: string): string {
+  return redisKey('auth', KEY_PREFIX[purpose], userId);
 }
 
-export function otpAttemptsKey(userId: string): string {
-  return redisKey('auth', 'otp-attempts', userId);
+export function otpAttemptsKey(purpose: OtpPurpose, userId: string): string {
+  return redisKey('auth', `${KEY_PREFIX[purpose]}-attempts`, userId);
 }
 
-export function otpCooldownKey(userId: string): string {
-  return redisKey('auth', 'otp-cooldown', userId);
+export function otpCooldownKey(purpose: OtpPurpose, userId: string): string {
+  return redisKey('auth', `${KEY_PREFIX[purpose]}-cooldown`, userId);
 }
 
-export function otpDailyAttemptsKey(userId: string): string {
-  return redisKey('auth', 'otp-daily-attempts', userId);
+export function otpDailyAttemptsKey(
+  purpose: OtpPurpose,
+  userId: string,
+): string {
+  return redisKey('auth', `${KEY_PREFIX[purpose]}-daily-attempts`, userId);
 }
 
-export function otpResendsKey(userId: string): string {
-  return redisKey('auth', 'otp-resends', userId);
+export function otpResendsKey(purpose: OtpPurpose, userId: string): string {
+  return redisKey('auth', `${KEY_PREFIX[purpose]}-resends`, userId);
 }
 
 /**
- * One-time codes for email verification. Only the argon2id hash is stored,
+ * One-time codes, for email verification and sign-in. Only the argon2id hash is stored,
  * in Redis, with a TTL; issuing a new code replaces the previous one.
  */
 @Injectable()
@@ -59,14 +74,19 @@ export class OtpService {
    * Returns the plain code, to be sent to the user and never stored. Also
    * starts the resend cooldown.
    */
-  async issue(userId: string): Promise<string> {
+  async issue(purpose: OtpPurpose, userId: string): Promise<string> {
     const code = generateCode();
     const hash = await this.passwordService.hash(code);
     await this.redis
       .multi()
-      .set(otpKey(userId), hash, 'EX', OTP_TTL_SECONDS)
-      .del(otpAttemptsKey(userId))
-      .set(otpCooldownKey(userId), '1', 'EX', OTP_RESEND_COOLDOWN_SECONDS)
+      .set(otpKey(purpose, userId), hash, 'EX', OTP_TTL_SECONDS)
+      .del(otpAttemptsKey(purpose, userId))
+      .set(
+        otpCooldownKey(purpose, userId),
+        '1',
+        'EX',
+        OTP_RESEND_COOLDOWN_SECONDS,
+      )
       .exec();
     return code;
   }
@@ -75,9 +95,12 @@ export class OtpService {
    * Claims the right to send a new code. False while the cooldown of the
    * previous code runs; SET NX makes parallel requests claim it only once.
    */
-  async tryStartCooldown(userId: string): Promise<boolean> {
+  async tryStartCooldown(
+    purpose: OtpPurpose,
+    userId: string,
+  ): Promise<boolean> {
     const result = await this.redis.set(
-      otpCooldownKey(userId),
+      otpCooldownKey(purpose, userId),
       '1',
       'EX',
       OTP_RESEND_COOLDOWN_SECONDS,
@@ -87,25 +110,25 @@ export class OtpService {
   }
 
   /** Lets the user ask again at once, e.g. after a failed send. */
-  async clearCooldown(userId: string): Promise<void> {
-    await this.redis.del(otpCooldownKey(userId));
+  async clearCooldown(purpose: OtpPurpose, userId: string): Promise<void> {
+    await this.redis.del(otpCooldownKey(purpose, userId));
   }
 
   /**
    * Counts a resend request. False once OTP_MAX_RESENDS is exceeded within
    * OTP_RESEND_WINDOW_SECONDS; the window starts at the first resend.
    */
-  async tryCountResend(userId: string): Promise<boolean> {
+  async tryCountResend(purpose: OtpPurpose, userId: string): Promise<boolean> {
     const count = await this.incrementWithin(
-      otpResendsKey(userId),
+      otpResendsKey(purpose, userId),
       OTP_RESEND_WINDOW_SECONDS,
     );
     return count <= OTP_MAX_RESENDS;
   }
 
   /** True once the user has used up their daily attempts. */
-  async isLocked(userId: string): Promise<boolean> {
-    const value = await this.redis.get(otpDailyAttemptsKey(userId));
+  async isLocked(purpose: OtpPurpose, userId: string): Promise<boolean> {
+    const value = await this.redis.get(otpDailyAttemptsKey(purpose, userId));
     return value !== null && Number(value) >= OTP_DAILY_MAX_ATTEMPTS;
   }
 
@@ -117,12 +140,16 @@ export class OtpService {
    * code is needed, after OTP_DAILY_MAX_ATTEMPTS the user is locked until the
    * daily window ends.
    */
-  async verify(userId: string, code: string): Promise<OtpCheck> {
-    const hash = await this.redis.get(otpKey(userId));
+  async verify(
+    purpose: OtpPurpose,
+    userId: string,
+    code: string,
+  ): Promise<OtpCheck> {
+    const hash = await this.redis.get(otpKey(purpose, userId));
     if (hash === null) return 'expired';
 
-    const attemptsKey = otpAttemptsKey(userId);
-    const dailyKey = otpDailyAttemptsKey(userId);
+    const attemptsKey = otpAttemptsKey(purpose, userId);
+    const dailyKey = otpDailyAttemptsKey(purpose, userId);
     const results = await this.redis
       .multi()
       .incr(attemptsKey)
@@ -137,11 +164,11 @@ export class OtpService {
       !Number.isFinite(dailyAttempts) ||
       dailyAttempts > OTP_DAILY_MAX_ATTEMPTS
     ) {
-      await this.revoke(userId);
+      await this.revoke(purpose, userId);
       return 'locked';
     }
     if (!Number.isFinite(attempts) || attempts > OTP_MAX_ATTEMPTS) {
-      await this.revoke(userId);
+      await this.revoke(purpose, userId);
       return 'too_many_attempts';
     }
 
@@ -149,7 +176,7 @@ export class OtpService {
 
     // DEL is atomic: when two requests send the right code at once, only the
     // one that actually removes it is valid, so a code opens one session.
-    const consumed = await this.redis.del(otpKey(userId));
+    const consumed = await this.redis.del(otpKey(purpose, userId));
     await this.redis.del(attemptsKey);
     return consumed === 1 ? 'valid' : 'expired';
   }
@@ -158,8 +185,11 @@ export class OtpService {
    * Revokes the current code and its attempts. The daily budget and the
    * resend counter are kept on purpose: they must outlive individual codes.
    */
-  async revoke(userId: string): Promise<void> {
-    await this.redis.del(otpKey(userId), otpAttemptsKey(userId));
+  async revoke(purpose: OtpPurpose, userId: string): Promise<void> {
+    await this.redis.del(
+      otpKey(purpose, userId),
+      otpAttemptsKey(purpose, userId),
+    );
   }
 
   /** INCR with a TTL set on the first hit only, so the window is fixed. */

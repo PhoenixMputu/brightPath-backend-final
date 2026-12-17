@@ -222,6 +222,31 @@ describe('UsersService', () => {
     await expect(service.findByEmail('nobody@example.com')).resolves.toBeNull();
   });
 
+  it('reads only the sign-in fields when looking up credentials', async () => {
+    const credentials = {
+      id: 'u-1',
+      email: profile.email,
+      firstName: profile.firstName,
+      status: 'ACTIVE',
+      passwordHash: '$argon2id$hash',
+    };
+    prisma.user.findUnique.mockResolvedValue(credentials);
+
+    await expect(
+      service.findCredentialsByEmail(profile.email),
+    ).resolves.toEqual(credentials);
+    expect(prisma.user.findUnique).toHaveBeenCalledWith({
+      where: { email: profile.email },
+      select: {
+        id: true,
+        email: true,
+        firstName: true,
+        status: true,
+        passwordHash: true,
+      },
+    });
+  });
+
   it('finds a user by id without the password hash', async () => {
     const createdAt = new Date();
     prisma.user.findUnique.mockResolvedValue({

@@ -11,6 +11,7 @@ import {
   ApiBadRequestResponse,
   ApiConflictResponse,
   ApiCreatedResponse,
+  ApiForbiddenResponse,
   ApiOkResponse,
   ApiOperation,
   ApiServiceUnavailableResponse,
@@ -34,12 +35,15 @@ import {
 import { AuthCookiesInterceptor } from './auth-cookies.interceptor.js';
 import { AuthService } from './auth.service.js';
 import { CurrentRefreshSession } from './decorators/current-refresh-session.decorator.js';
+import { LoginResponseDto } from './dto/login-response.dto.js';
+import { LoginDto } from './dto/login.dto.js';
 import { MessageResponseDto } from './dto/message-response.dto.js';
 import { RegisterResponseDto } from './dto/register-response.dto.js';
 import { RegisterDto } from './dto/register.dto.js';
 import { ResendVerificationCodeDto } from './dto/resend-verification-code.dto.js';
 import { VerifyEmailResponseDto } from './dto/verify-email-response.dto.js';
 import { VerifyEmailDto } from './dto/verify-email.dto.js';
+import { VerifyLoginDto } from './dto/verify-login.dto.js';
 import { JwtRefreshGuard } from './guards/jwt-refresh.guard.js';
 import type { RefreshSession } from './strategies/jwt-refresh.strategy.js';
 
@@ -47,6 +51,10 @@ export const REGISTER_SUCCESS_MESSAGE =
   'User registered successfully. A verification code has been sent by email.';
 
 export const VERIFY_EMAIL_SUCCESS_MESSAGE = 'Email verified successfully.';
+
+export const LOGIN_CODE_SENT_MESSAGE = 'A sign-in code has been sent by email.';
+
+export const LOGIN_SUCCESS_MESSAGE = 'Signed in successfully.';
 
 export const REFRESH_SUCCESS_MESSAGE = 'Session refreshed successfully.';
 
@@ -157,6 +165,71 @@ export class AuthController {
   ): Promise<MessageResponseDto> {
     await this.authService.resendVerificationCode(dto);
     return { message: RESEND_CODE_MESSAGE };
+  }
+
+  @Public()
+  @Post('login')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Sign in, step 1: check the password and email a code',
+    description:
+      'Checks the email and password, then emails a 6-digit sign-in code, valid for 10 minutes. No session is opened yet: send the code to POST /auth/verify-login. At most one code per minute and 5 per hour.',
+  })
+  @ApiOkResponse({ type: MessageResponseDto })
+  @ApiBadRequestResponse({
+    description: 'Invalid request body. `code` is VALIDATION_FAILED.',
+  })
+  @ApiUnauthorizedResponse({
+    description:
+      'Unknown email or wrong password; the answer does not say which. `code` is INVALID_CREDENTIALS.',
+  })
+  @ApiForbiddenResponse({
+    description:
+      'Right password, but the email is not verified yet: finish the registration first. `code` is EMAIL_NOT_VERIFIED.',
+  })
+  @ApiTooManyRequestsResponse({
+    description:
+      '`code` is OTP_RESEND_TOO_SOON (a code was sent less than a minute ago), OTP_RESEND_LIMIT_REACHED (5 codes in the last hour), OTP_VERIFICATION_LOCKED (15 wrong codes in 24 hours) or TOO_MANY_REQUESTS.',
+  })
+  @ApiServiceUnavailableResponse({
+    description:
+      'The email could not be sent; retry at once. `code` is LOGIN_CODE_NOT_SENT.',
+  })
+  async login(@Body() dto: LoginDto): Promise<MessageResponseDto> {
+    await this.authService.login(dto);
+    return { message: LOGIN_CODE_SENT_MESSAGE };
+  }
+
+  @Public()
+  @Post('verify-login')
+  @HttpCode(HttpStatus.OK)
+  @UseInterceptors(AuthCookiesInterceptor)
+  @ApiOperation({
+    summary: 'Sign in, step 2: exchange the emailed code for a session',
+    description:
+      'Opens a new session: the tokens are set as httpOnly cookies, never returned in the body. A code allows 5 attempts and is single-use. A user gets at most 15 attempts per 24 hours across all sign-in codes.',
+  })
+  @ApiOkResponse({ type: LoginResponseDto, headers: AUTH_COOKIE_HEADERS })
+  @ApiBadRequestResponse({
+    description:
+      'Invalid body, or `code` is OTP_INVALID (wrong code, unknown or unverified email) or OTP_EXPIRED.',
+  })
+  @ApiTooManyRequestsResponse({
+    description:
+      'Too many wrong codes; the code is revoked. `code` is OTP_TOO_MANY_ATTEMPTS (5 attempts on this code, sign in again) or OTP_VERIFICATION_LOCKED (15 attempts in 24 hours, wait).',
+  })
+  @ApiServiceUnavailableResponse({
+    description:
+      'The code was right but the session could not be opened; sign in again for a new code. `code` is SESSION_NOT_OPENED.',
+  })
+  async verifyLogin(
+    @Body() dto: VerifyLoginDto,
+  ): Promise<AuthCookiesResult<LoginResponseDto>> {
+    const { user, tokens } = await this.authService.verifyLogin(dto);
+    return new AuthCookiesResult(
+      { message: LOGIN_SUCCESS_MESSAGE, data: user },
+      tokens,
+    );
   }
 
   // Public for the global access-token guard (the access token is usually

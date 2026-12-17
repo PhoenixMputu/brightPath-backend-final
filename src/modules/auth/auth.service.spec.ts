@@ -21,10 +21,15 @@ describe('AuthService', () => {
     create: vi.fn(),
     delete: vi.fn(),
     findByEmail: vi.fn(),
+    findCredentialsByEmail: vi.fn(),
     activate: vi.fn(),
     isActive: vi.fn(),
   };
-  const passwordService = { hash: vi.fn(), verify: vi.fn() };
+  const passwordService = {
+    hash: vi.fn(),
+    verify: vi.fn(),
+    verifyNothing: vi.fn(),
+  };
   const otpService = {
     issue: vi.fn(),
     revoke: vi.fn(),
@@ -96,7 +101,7 @@ describe('AuthService', () => {
   it('issues a code for the new user and emails it to them', async () => {
     await service.register(dto);
 
-    expect(otpService.issue).toHaveBeenCalledWith('u-1');
+    expect(otpService.issue).toHaveBeenCalledWith('registration', 'u-1');
     expect(emailService.send).toHaveBeenCalledWith(
       expect.objectContaining({
         to: profile.email,
@@ -138,7 +143,7 @@ describe('AuthService', () => {
       code: 'VERIFICATION_EMAIL_NOT_SENT',
       message: 'Verification email could not be sent, please try again',
     });
-    expect(otpService.revoke).toHaveBeenCalledWith('u-1');
+    expect(otpService.revoke).toHaveBeenCalledWith('registration', 'u-1');
     expect(usersService.delete).toHaveBeenCalledWith('u-1');
   });
 
@@ -154,7 +159,7 @@ describe('AuthService', () => {
       code: 'EMAIL_UNDELIVERABLE',
       message: 'This email address cannot receive emails, use another one',
     });
-    expect(otpService.revoke).toHaveBeenCalledWith('u-1');
+    expect(otpService.revoke).toHaveBeenCalledWith('registration', 'u-1');
     expect(usersService.delete).toHaveBeenCalledWith('u-1');
   });
 
@@ -205,7 +210,11 @@ describe('AuthService', () => {
           tokens,
         });
         expect(usersService.findByEmail).toHaveBeenCalledWith(profile.email);
-        expect(otpService.verify).toHaveBeenCalledWith('u-1', '042137');
+        expect(otpService.verify).toHaveBeenCalledWith(
+          'registration',
+          'u-1',
+          '042137',
+        );
         expect(tokenService.issue).toHaveBeenCalledWith('u-1');
         expect(usersService.activate).toHaveBeenCalledWith('u-1');
       });
@@ -373,7 +382,7 @@ describe('AuthService', () => {
           message: 'Too many failed attempts, please try again later',
         },
       });
-      expect(otpService.isLocked).toHaveBeenCalledWith('u-1');
+      expect(otpService.isLocked).toHaveBeenCalledWith('registration', 'u-1');
       expect(otpService.tryStartCooldown).not.toHaveBeenCalled();
       expect(otpService.issue).not.toHaveBeenCalled();
       expect(emailService.send).not.toHaveBeenCalled();
@@ -390,7 +399,10 @@ describe('AuthService', () => {
           message: 'Too many codes requested, please try again later',
         },
       });
-      expect(otpService.tryCountResend).toHaveBeenCalledWith('u-1');
+      expect(otpService.tryCountResend).toHaveBeenCalledWith(
+        'registration',
+        'u-1',
+      );
       expect(otpService.issue).not.toHaveBeenCalled();
       expect(emailService.send).not.toHaveBeenCalled();
     });
@@ -409,8 +421,11 @@ describe('AuthService', () => {
       await service.resendVerificationCode(input);
 
       expect(usersService.findByEmail).toHaveBeenCalledWith(profile.email);
-      expect(otpService.tryStartCooldown).toHaveBeenCalledWith('u-1');
-      expect(otpService.issue).toHaveBeenCalledWith('u-1');
+      expect(otpService.tryStartCooldown).toHaveBeenCalledWith(
+        'registration',
+        'u-1',
+      );
+      expect(otpService.issue).toHaveBeenCalledWith('registration', 'u-1');
       const [first, second] = emailService.send.mock.calls.map(
         ([arg]) => arg as { to: string; idempotencyKey: string; text: string },
       );
@@ -463,7 +478,10 @@ describe('AuthService', () => {
       expect((err as ServiceUnavailableException).getResponse()).toMatchObject({
         code: 'VERIFICATION_EMAIL_NOT_SENT',
       });
-      expect(otpService.clearCooldown).toHaveBeenCalledWith('u-1');
+      expect(otpService.clearCooldown).toHaveBeenCalledWith(
+        'registration',
+        'u-1',
+      );
       // Unlike a failed registration, the account is kept.
       expect(usersService.delete).not.toHaveBeenCalled();
     });
@@ -476,7 +494,249 @@ describe('AuthService', () => {
         .catch((e: unknown) => e);
       expect(err).toBeInstanceOf(ServiceUnavailableException);
       expect(emailService.send).not.toHaveBeenCalled();
-      expect(otpService.clearCooldown).toHaveBeenCalledWith('u-1');
+      expect(otpService.clearCooldown).toHaveBeenCalledWith(
+        'registration',
+        'u-1',
+      );
+    });
+  });
+
+  describe('login', () => {
+    const credentials = {
+      id: 'u-1',
+      email: profile.email,
+      firstName: profile.firstName,
+      status: 'ACTIVE' as const,
+      passwordHash: '$argon2id$stored',
+    };
+    const login = { email: profile.email, password: 'Str0ngPassword' };
+
+    /** Status and body of the HttpException `login` rejects with. */
+    const errorOf = async () => {
+      const err = (await service
+        .login(login)
+        .catch((e: unknown) => e)) as HttpException;
+      return { status: err.getStatus(), body: err.getResponse() };
+    };
+
+    beforeEach(() => {
+      usersService.findCredentialsByEmail.mockResolvedValue(credentials);
+      passwordService.verify.mockResolvedValue(true);
+      passwordService.verifyNothing.mockResolvedValue(false);
+      otpService.isLocked.mockResolvedValue(false);
+      otpService.tryStartCooldown.mockResolvedValue(true);
+      otpService.tryCountResend.mockResolvedValue(true);
+      otpService.clearCooldown.mockResolvedValue(undefined);
+    });
+
+    it('checks the password, then emails a sign-in code', async () => {
+      await expect(service.login(login)).resolves.toBeUndefined();
+
+      expect(usersService.findCredentialsByEmail).toHaveBeenCalledWith(
+        profile.email,
+      );
+      expect(passwordService.verify).toHaveBeenCalledWith(
+        '$argon2id$stored',
+        'Str0ngPassword',
+      );
+      expect(otpService.issue).toHaveBeenCalledWith('login', 'u-1');
+      expect(emailService.send).toHaveBeenCalledWith(
+        expect.objectContaining({
+          to: profile.email,
+          subject: 'Your BrightPath sign-in code: 042137',
+          idempotencyKey: expect.stringMatching(
+            /^login-otp\/u-1\/[0-9a-f-]{36}$/,
+          ) as string,
+        }),
+      );
+      // No session before the code is verified.
+      expect(tokenService.issue).not.toHaveBeenCalled();
+    });
+
+    it('answers 401 INVALID_CREDENTIALS on a wrong password, and sends nothing', async () => {
+      passwordService.verify.mockResolvedValue(false);
+
+      await expect(errorOf()).resolves.toEqual({
+        status: 401,
+        body: {
+          statusCode: 401,
+          code: 'INVALID_CREDENTIALS',
+          message: 'Email or password is incorrect',
+        },
+      });
+      expect(otpService.issue).not.toHaveBeenCalled();
+      expect(emailService.send).not.toHaveBeenCalled();
+    });
+
+    it('answers an unknown email like a wrong password, after the same hashing work', async () => {
+      usersService.findCredentialsByEmail.mockResolvedValue(null);
+
+      const unknown = await errorOf();
+      passwordService.verify.mockResolvedValue(false);
+      usersService.findCredentialsByEmail.mockResolvedValue(credentials);
+
+      await expect(errorOf()).resolves.toEqual(unknown);
+      expect(passwordService.verifyNothing).toHaveBeenCalledWith(
+        'Str0ngPassword',
+      );
+      expect(otpService.issue).not.toHaveBeenCalled();
+    });
+
+    it('answers 403 EMAIL_NOT_VERIFIED for an inactive account with the right password', async () => {
+      usersService.findCredentialsByEmail.mockResolvedValue({
+        ...credentials,
+        status: 'INACTIVE',
+      });
+
+      await expect(errorOf()).resolves.toMatchObject({
+        status: 403,
+        body: { code: 'EMAIL_NOT_VERIFIED' },
+      });
+      expect(otpService.issue).not.toHaveBeenCalled();
+    });
+
+    it('does not reveal an inactive account behind a wrong password', async () => {
+      usersService.findCredentialsByEmail.mockResolvedValue({
+        ...credentials,
+        status: 'INACTIVE',
+      });
+      passwordService.verify.mockResolvedValue(false);
+
+      await expect(errorOf()).resolves.toMatchObject({
+        status: 401,
+        body: { code: 'INVALID_CREDENTIALS' },
+      });
+    });
+
+    it.each([
+      [
+        'the user is locked',
+        () => otpService.isLocked.mockResolvedValue(true),
+        'OTP_VERIFICATION_LOCKED',
+      ],
+      [
+        'a code was sent less than a minute ago',
+        () => otpService.tryStartCooldown.mockResolvedValue(false),
+        'OTP_RESEND_TOO_SOON',
+      ],
+      [
+        'too many codes were sent this hour',
+        () => otpService.tryCountResend.mockResolvedValue(false),
+        'OTP_RESEND_LIMIT_REACHED',
+      ],
+    ])('answers 429 and sends nothing when %s', async (_, arrange, code) => {
+      arrange();
+
+      await expect(errorOf()).resolves.toMatchObject({
+        status: 429,
+        body: { code },
+      });
+      expect(otpService.issue).not.toHaveBeenCalled();
+      expect(emailService.send).not.toHaveBeenCalled();
+    });
+
+    it('uses the sign-in limits, not the registration ones', async () => {
+      await service.login(login);
+
+      for (const call of [
+        otpService.isLocked,
+        otpService.tryStartCooldown,
+        otpService.tryCountResend,
+        otpService.issue,
+      ]) {
+        expect(call).toHaveBeenCalledWith('login', 'u-1');
+      }
+    });
+
+    it('answers 503 LOGIN_CODE_NOT_SENT and lifts the cooldown when the email fails', async () => {
+      emailService.send.mockRejectedValue(new EmailDeliveryError('down'));
+
+      await expect(errorOf()).resolves.toMatchObject({
+        status: 503,
+        body: { code: 'LOGIN_CODE_NOT_SENT' },
+      });
+      expect(otpService.clearCooldown).toHaveBeenCalledWith('login', 'u-1');
+    });
+
+    it('answers 503 LOGIN_CODE_NOT_SENT when the code cannot be stored', async () => {
+      otpService.issue.mockRejectedValue(new Error('ECONNREFUSED'));
+
+      await expect(errorOf()).resolves.toMatchObject({
+        status: 503,
+        body: { code: 'LOGIN_CODE_NOT_SENT' },
+      });
+      expect(emailService.send).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('verifyLogin', () => {
+    const active = { ...user, status: 'ACTIVE' as const };
+    const dto = { email: profile.email, code: '042137' };
+
+    const errorOf = async () => {
+      const err = (await service
+        .verifyLogin(dto)
+        .catch((e: unknown) => e)) as HttpException;
+      return { status: err.getStatus(), body: err.getResponse() };
+    };
+
+    beforeEach(() => {
+      usersService.findByEmail.mockResolvedValue(active);
+      otpService.verify.mockResolvedValue('valid');
+      tokenService.issue.mockResolvedValue(tokens);
+    });
+
+    it('opens a session when the sign-in code matches', async () => {
+      await expect(service.verifyLogin(dto)).resolves.toEqual({
+        user: active,
+        tokens,
+      });
+      expect(otpService.verify).toHaveBeenCalledWith('login', 'u-1', '042137');
+      expect(tokenService.issue).toHaveBeenCalledWith('u-1');
+      expect(usersService.activate).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['unknown', null],
+      ['inactive', user],
+    ])(
+      'answers 400 OTP_INVALID for an %s account without checking a code',
+      async (_, found) => {
+        usersService.findByEmail.mockResolvedValue(found);
+
+        await expect(errorOf()).resolves.toMatchObject({
+          status: 400,
+          body: { code: 'OTP_INVALID' },
+        });
+        expect(otpService.verify).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      ['invalid', 400, 'OTP_INVALID'],
+      ['expired', 400, 'OTP_EXPIRED'],
+      ['too_many_attempts', 429, 'OTP_TOO_MANY_ATTEMPTS'],
+      ['locked', 429, 'OTP_VERIFICATION_LOCKED'],
+    ])(
+      'answers %s with %i %s and opens no session',
+      async (check, status, code) => {
+        otpService.verify.mockResolvedValue(check);
+
+        await expect(errorOf()).resolves.toMatchObject({
+          status,
+          body: { code },
+        });
+        expect(tokenService.issue).not.toHaveBeenCalled();
+      },
+    );
+
+    it('answers 503 SESSION_NOT_OPENED when the session cannot be stored', async () => {
+      tokenService.issue.mockRejectedValue(new Error('ECONNREFUSED'));
+
+      await expect(errorOf()).resolves.toMatchObject({
+        status: 503,
+        body: { code: 'SESSION_NOT_OPENED' },
+      });
     });
   });
 
