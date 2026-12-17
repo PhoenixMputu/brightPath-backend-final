@@ -21,6 +21,15 @@ export interface CreateUserInput {
   passwordHash: string;
 }
 
+/** What sign-in needs to check a password. Internal: never returned. */
+export interface UserCredentials {
+  id: string;
+  email: string;
+  firstName: string;
+  status: UserStatus;
+  passwordHash: string;
+}
+
 /**
  * Only the fields exposed by UserDto are read from the database; in
  * particular `passwordHash` is never selected here.
@@ -104,6 +113,23 @@ export class UsersService {
       select: USER_SELECT,
     });
     return user && toUserDto(user);
+  }
+
+  /**
+   * The only read that selects `passwordHash`, for sign-in. Never map the
+   * result to a response.
+   */
+  async findCredentialsByEmail(email: string): Promise<UserCredentials | null> {
+    return this.prisma.user.findUnique({
+      where: { email },
+      select: {
+        id: true,
+        email: true,
+        firstName: true,
+        status: true,
+        passwordHash: true,
+      },
+    });
   }
 
   /** Throws 404 USER_NOT_FOUND, e.g. when the account was deleted. */

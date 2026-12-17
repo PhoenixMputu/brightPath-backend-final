@@ -1,4 +1,4 @@
-import { verificationEmail } from './verification-email.js';
+import { loginCodeEmail, verificationEmail } from './verification-email.js';
 
 describe('verificationEmail', () => {
   it('puts the code and its validity in both bodies', () => {
@@ -17,5 +17,24 @@ describe('verificationEmail', () => {
 
     expect(html).not.toContain('<img');
     expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
+  });
+});
+
+describe('loginCodeEmail', () => {
+  it('puts the sign-in code and its validity in both bodies', () => {
+    const email = loginCodeEmail('Victory', '042137');
+
+    expect(email.subject).toBe('Your BrightPath sign-in code: 042137');
+    for (const body of [email.text, email.html]) {
+      expect(body).toContain('sign-in code is');
+      expect(body).toContain('042137');
+      expect(body).toContain('10 minutes');
+      expect(body).toContain('Victory');
+    }
+  });
+
+  it('escapes the first name in the HTML body', () => {
+    const { html } = loginCodeEmail('<b>x</b>', '1');
+    expect(html).not.toContain('<b>');
   });
 });

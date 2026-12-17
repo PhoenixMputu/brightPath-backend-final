@@ -5,7 +5,7 @@ import { OTP_LENGTH } from '../otp.service.js';
 import { normalizeEmail } from './register.dto.js';
 
 /** Exactly OTP_LENGTH digits. String.raw keeps `\d` (a template would drop the backslash). */
-const OTP_PATTERN = String.raw`^\d{${OTP_LENGTH}}$`;
+export const OTP_PATTERN = String.raw`^\d{${OTP_LENGTH}}$`;
 
 export class VerifyEmailDto {
   @ApiProperty({
