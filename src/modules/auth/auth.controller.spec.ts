@@ -17,6 +17,7 @@ import {
   LOGIN_CODE_SENT_MESSAGE,
   LOGIN_SUCCESS_MESSAGE,
   PASSWORD_RESET_MESSAGE,
+  LOGOUT_SUCCESS_MESSAGE,
   REFRESH_SUCCESS_MESSAGE,
   REGISTER_SUCCESS_MESSAGE,
   RESEND_CODE_MESSAGE,
@@ -37,6 +38,7 @@ describe('AuthController', () => {
     login: vi.fn(),
     verifyLogin: vi.fn(),
     refresh: vi.fn(),
+    logout: vi.fn(),
     forgotPassword: vi.fn(),
     verifyPasswordResetCode: vi.fn(),
     resetPassword: vi.fn(),
@@ -507,6 +509,55 @@ describe('AuthController', () => {
 
       const res = await refresh().expect(401);
       expect(res.body.code).toBe('REFRESH_TOKEN_INVALID');
+      expect(res.headers['set-cookie']).toBeUndefined();
+    });
+  });
+
+  describe('POST /auth/logout', () => {
+    const logout = (cookie?: string) => {
+      const req = request(app.getHttpServer()).post('/api/v1/auth/logout');
+      return cookie ? req.set('Cookie', cookie) : req;
+    };
+
+    it('ends the session of the cookies and clears both cookies', async () => {
+      authService.logout.mockResolvedValue(undefined);
+
+      const res = await logout('access_token=a.jwt; refresh_token=r.jwt')
+        .expect(200)
+        .expect({ message: LOGOUT_SUCCESS_MESSAGE });
+
+      expect(authService.logout).toHaveBeenCalledWith({
+        accessToken: 'a.jwt',
+        refreshToken: 'r.jwt',
+      });
+      const cookies = ([] as string[]).concat(res.headers['set-cookie'] ?? []);
+      expect(cookies).toEqual(
+        expect.arrayContaining([
+          expect.stringMatching(
+            /^access_token=; Path=\/; Expires=Thu, 01 Jan 1970 .*HttpOnly; Secure; SameSite=Strict$/,
+          ),
+          expect.stringMatching(
+            /^refresh_token=; Path=\/api\/v1\/auth; Expires=Thu, 01 Jan 1970 .*HttpOnly; Secure; SameSite=Strict$/,
+          ),
+        ]),
+      );
+      expect(res.headers['cache-control']).toBe('no-store');
+    });
+
+    it('works without any cookie, as a public route', async () => {
+      authService.logout.mockResolvedValue(undefined);
+
+      await logout().expect(200);
+      expect(authService.logout).toHaveBeenCalledWith({
+        accessToken: null,
+        refreshToken: null,
+      });
+    });
+
+    it('keeps the cookies when the session could not be ended', async () => {
+      authService.logout.mockRejectedValue(new Error('ECONNREFUSED'));
+
+      const res = await logout('refresh_token=r.jwt').expect(500);
       expect(res.headers['set-cookie']).toBeUndefined();
     });
   });

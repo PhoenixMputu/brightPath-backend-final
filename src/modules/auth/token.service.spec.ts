@@ -280,4 +280,55 @@ describe('TokenService', () => {
       ]);
     });
   });
+
+  describe('sessionOf', () => {
+    const sign = (payload: object, secret: string, expiresIn = 900) =>
+      jwt.signAsync(payload, { secret, expiresIn, algorithm: 'HS256' });
+    const refreshClaims = { sub: 'u-1', sid: 's-1', typ: 'refresh' };
+    const accessClaims = { sub: 'u-1', sid: 's-2', typ: 'access' };
+
+    it('reads the session from the refresh token first', async () => {
+      const tokens = {
+        refreshToken: await sign(refreshClaims, env.JWT_REFRESH_SECRET),
+        accessToken: await sign(accessClaims, env.JWT_ACCESS_SECRET),
+      };
+      await expect(service.sessionOf(tokens)).resolves.toEqual({
+        userId: 'u-1',
+        sessionId: 's-1',
+      });
+    });
+
+    it('falls back to the access token, even an expired one', async () => {
+      const tokens = {
+        refreshToken: 'not-a-jwt',
+        accessToken: await sign(accessClaims, env.JWT_ACCESS_SECRET, -60),
+      };
+      await expect(service.sessionOf(tokens)).resolves.toEqual({
+        userId: 'u-1',
+        sessionId: 's-2',
+      });
+    });
+
+    it('finds no session without a token', async () => {
+      await expect(
+        service.sessionOf({ refreshToken: null, accessToken: null }),
+      ).resolves.toBeNull();
+    });
+
+    it('finds no session in a token signed with another secret', async () => {
+      const forged = await sign(accessClaims, 'x'.repeat(32));
+      await expect(
+        service.sessionOf({ refreshToken: null, accessToken: forged }),
+      ).resolves.toBeNull();
+    });
+
+    it('does not take one kind of token for the other', async () => {
+      const tokens = {
+        // Each signed with the other kind's secret and claims swapped.
+        refreshToken: await sign(accessClaims, env.JWT_REFRESH_SECRET),
+        accessToken: await sign(refreshClaims, env.JWT_ACCESS_SECRET),
+      };
+      await expect(service.sessionOf(tokens)).resolves.toBeNull();
+    });
+  });
 });

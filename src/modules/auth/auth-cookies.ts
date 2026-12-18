@@ -1,4 +1,4 @@
-import type { CookieOptions, Response } from 'express';
+import type { CookieOptions, Request, Response } from 'express';
 import { API_PREFIX } from '../../common/api-prefix.js';
 import type { AuthTokens } from './token.service.js';
 
@@ -36,6 +36,43 @@ export function secureCookieOptions(domain: string | undefined): CookieOptions {
     sameSite: 'strict',
     ...(domain ? { domain } : {}),
   };
+}
+
+/** The auth cookies a request carries, each null when missing. */
+export interface SessionCookies {
+  accessToken: string | null;
+  refreshToken: string | null;
+}
+
+function cookieValue(req: Request, name: string): string | null {
+  const value: unknown = (req.cookies as Record<string, unknown> | undefined)?.[
+    name
+  ];
+  return typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+export function sessionCookiesFromRequest(req: Request): SessionCookies {
+  return {
+    accessToken: cookieValue(req, ACCESS_TOKEN_COOKIE),
+    refreshToken: cookieValue(req, REFRESH_TOKEN_COOKIE),
+  };
+}
+
+/**
+ * Removes both auth cookies. Path and domain must match the ones they were
+ * set with, or the browser keeps them.
+ */
+export function clearAuthCookies(
+  res: Response,
+  domain: string | undefined,
+): void {
+  const options = secureCookieOptions(domain);
+  res.clearCookie(ACCESS_TOKEN_COOKIE, { ...options, path: '/' });
+  res.clearCookie(REFRESH_TOKEN_COOKIE, {
+    ...options,
+    path: REFRESH_TOKEN_COOKIE_PATH,
+  });
+  res.setHeader('Cache-Control', 'no-store');
 }
 
 export function setAuthCookies(

@@ -874,6 +874,59 @@ describe('Email verification (e2e)', () => {
     await me(refreshed.access_token.value).expect(200);
   });
 
+  it('signs out: both tokens stop working and the cookies are cleared', async () => {
+    const { access, refresh, sid } = await signUp();
+    const logout = (cookie?: string) => {
+      const req = request(app.getHttpServer()).post('/api/v1/auth/logout');
+      return cookie ? req.set('Cookie', cookie) : req;
+    };
+
+    const res = await logout(
+      `access_token=${access}; refresh_token=${refresh}`,
+    ).expect(200);
+    const cleared = cookiesOf(res);
+    expect(cleared.access_token.value).toBe('');
+    expect(cleared.refresh_token.value).toBe('');
+    expect(redis.store.has(`brightpath:auth:session:${sid}`)).toBe(false);
+
+    const me = await request(app.getHttpServer())
+      .get('/api/v1/users/me')
+      .set('Cookie', `access_token=${access}`)
+      .expect(401);
+    expect(me.body.code).not.toBe('SESSION_REVOKED');
+    expect((await refreshWith(refresh).expect(401)).body.code).toBe(
+      'REFRESH_TOKEN_INVALID',
+    );
+
+    // Signing out again, or with no cookie, still succeeds.
+    await logout(`refresh_token=${refresh}`).expect(200);
+    await logout().expect(200);
+  });
+
+  it('does not sign out a newer session with an old token', async () => {
+    const first = await signUp();
+    await post('login', {
+      email: profile.email,
+      password: profile.password,
+    }).expect(200);
+    const second = cookiesOf(
+      await post('verify-login', {
+        email: profile.email,
+        code: lastCode(),
+      }).expect(200),
+    );
+
+    await request(app.getHttpServer())
+      .post('/api/v1/auth/logout')
+      .set('Cookie', `refresh_token=${first.refresh}`)
+      .expect(200);
+
+    await request(app.getHttpServer())
+      .get('/api/v1/users/me')
+      .set('Cookie', `access_token=${second.access_token.value}`)
+      .expect(200);
+  });
+
   it('adopts a session opened before single sessions on its next refresh', async () => {
     const { access, refresh } = await signUp();
     const currentKey =
