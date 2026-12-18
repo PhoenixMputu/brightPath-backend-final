@@ -7,6 +7,7 @@ import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import { configureApp } from '../../app.setup.js';
 import { JwtStrategy } from '../../modules/auth/strategies/jwt.strategy.js';
+import { TokenService } from '../../modules/auth/token.service.js';
 import {
   type AuthUser,
   CurrentUser,
@@ -15,6 +16,7 @@ import { Public } from '../decorators/public.decorator.js';
 import {
   ACCESS_TOKEN_EXPIRED_CODE,
   JwtAuthGuard,
+  SESSION_REVOKED_CODE,
   UNAUTHENTICATED_CODE,
 } from './jwt-auth.guard.js';
 
@@ -51,6 +53,7 @@ class PublicProbeController {
 describe('JwtAuthGuard with JwtStrategy', () => {
   let app: INestApplication;
   const jwt = new JwtService({});
+  const tokenService = { sessionStatus: vi.fn() };
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
@@ -58,6 +61,7 @@ describe('JwtAuthGuard with JwtStrategy', () => {
       controllers: [ProbeController, PublicProbeController],
       providers: [
         JwtStrategy,
+        { provide: TokenService, useValue: tokenService },
         { provide: APP_GUARD, useClass: JwtAuthGuard },
         {
           provide: ConfigService,
@@ -70,6 +74,11 @@ describe('JwtAuthGuard with JwtStrategy', () => {
   });
 
   afterAll(() => app.close());
+
+  beforeEach(() => {
+    tokenService.sessionStatus.mockReset();
+    tokenService.sessionStatus.mockResolvedValue('current');
+  });
 
   const sign = (
     payload: object,
@@ -158,6 +167,46 @@ describe('JwtAuthGuard with JwtStrategy', () => {
 
   it('tells the client to refresh when the token is only expired', async () => {
     const token = await sign(access, { expiresIn: -10 });
+    await expectCode(
+      closed(`access_token=${token}`),
+      ACCESS_TOKEN_EXPIRED_CODE,
+    );
+  });
+
+  it("checks the token's session is the user's current one", async () => {
+    const token = await sign(access);
+    await closed(`access_token=${token}`).expect(200);
+    expect(tokenService.sessionStatus).toHaveBeenCalledWith('u-1', 's-1');
+  });
+
+  it('answers SESSION_REVOKED once the account signed in elsewhere', async () => {
+    tokenService.sessionStatus.mockResolvedValue('replaced');
+    const token = await sign(access);
+
+    const { body } = await closed(`access_token=${token}`).expect(401);
+    expect(body).toEqual({
+      statusCode: 401,
+      code: SESSION_REVOKED_CODE,
+      message: 'Signed out: this account signed in on another device',
+    });
+  });
+
+  it('answers 500, not 401, when the session cannot be checked', async () => {
+    tokenService.sessionStatus.mockRejectedValue(new Error('ECONNREFUSED'));
+    const token = await sign(access);
+
+    await closed(`access_token=${token}`).expect(500);
+  });
+
+  it('does not look up the session of an invalid token', async () => {
+    await closed('access_token=not-a-jwt').expect(401);
+    expect(tokenService.sessionStatus).not.toHaveBeenCalled();
+  });
+
+  it('sends the client to refresh when the user has no current session', async () => {
+    tokenService.sessionStatus.mockResolvedValue('none');
+    const token = await sign(access);
+
     await expectCode(
       closed(`access_token=${token}`),
       ACCESS_TOKEN_EXPIRED_CODE,

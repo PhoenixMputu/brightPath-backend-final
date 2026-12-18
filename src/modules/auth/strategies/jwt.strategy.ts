@@ -4,8 +4,14 @@ import { PassportStrategy } from '@nestjs/passport';
 import type { Request } from 'express';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import type { AuthUser } from '../../../common/decorators/current-user.decorator.js';
+import {
+  ACCESS_TOKEN_EXPIRED_CODE,
+  SESSION_REVOKED_CODE,
+  UNAUTHENTICATED_CODE,
+} from '../../../common/guards/jwt-auth.guard.js';
 import type { Env } from '../../../config/env.schema.js';
 import { ACCESS_TOKEN_COOKIE } from '../auth-cookies.js';
+import { TokenService } from '../token.service.js';
 
 /**
  * Reads the access token from the httpOnly `access_token` cookie. The
@@ -22,15 +28,19 @@ export function accessTokenFromCookie(req: Request): string | null {
 /**
  * The 'jwt' strategy behind JwtAuthGuard. passport-jwt checks the signature
  * (access secret, HS256 only) and the expiry; `validate` then checks the
- * claims, so a refresh token can never pass as an access token.
+ * claims, so a refresh token can never pass as an access token, and that the
+ * token's session is still the user's current one.
  *
- * Stateless on purpose: the session is not looked up in Redis on every
- * request. A revoked session keeps working until its access token expires
- * (15 minutes by default); the refresh step is where revocation is enforced.
+ * That costs one Redis read per authenticated request, on purpose: a user is
+ * signed in on one device only, and the previous device must be signed out
+ * as soon as another one signs in, not when its access token expires.
  */
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
-  constructor(config: ConfigService<Env, true>) {
+  constructor(
+    config: ConfigService<Env, true>,
+    private readonly tokenService: TokenService,
+  ) {
     super({
       jwtFromRequest: ExtractJwt.fromExtractors([accessTokenFromCookie]),
       secretOrKey: config.get('JWT_ACCESS_SECRET', { infer: true }),
@@ -39,12 +49,38 @@ export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
     });
   }
 
-  validate(payload: unknown): AuthUser {
-    if (isAccessPayload(payload)) {
-      return { userId: payload.sub, sessionId: payload.sid };
+  async validate(payload: unknown): Promise<AuthUser> {
+    if (!isAccessPayload(payload)) {
+      throw new UnauthorizedException({
+        statusCode: 401,
+        code: UNAUTHENTICATED_CODE,
+        message: 'Authentication required',
+      });
     }
-    // The guard turns this into a 401 UNAUTHENTICATED.
-    throw new UnauthorizedException();
+    // A Redis failure throws here: the guard lets it through as a 500 rather
+    // than signing the user out.
+    const status = await this.tokenService.sessionStatus(
+      payload.sub,
+      payload.sid,
+    );
+    if (status === 'replaced') {
+      throw new UnauthorizedException({
+        statusCode: 401,
+        code: SESSION_REVOKED_CODE,
+        message: 'Signed out: this account signed in on another device',
+      });
+    }
+    if (status === 'none') {
+      // Send the client to POST /auth/refresh: it adopts a still valid
+      // session from before single sessions, and answers
+      // REFRESH_TOKEN_INVALID for one that really ended.
+      throw new UnauthorizedException({
+        statusCode: 401,
+        code: ACCESS_TOKEN_EXPIRED_CODE,
+        message: 'Access token expired, refresh it',
+      });
+    }
+    return { userId: payload.sub, sessionId: payload.sid };
   }
 }
 

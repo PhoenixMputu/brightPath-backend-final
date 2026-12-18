@@ -33,7 +33,7 @@ const { EmailService, EmailRecipientRejectedError } =
 const { JwtService } = await import('@nestjs/jwt');
 const { Prisma } = await import('../src/generated/prisma/client.js');
 const { setupSwagger } = await import('../src/swagger.js');
-const { ROTATE_SESSION_SCRIPT } =
+const { REVOKE_SESSION_SCRIPT, ROTATE_SESSION_SCRIPT } =
   await import('../src/modules/auth/token.service.js');
 const { otpClient } = await import('../src/modules/auth/otp.service.js');
 
@@ -75,16 +75,8 @@ function fakePrisma(rows: Province[]) {
 /** Map-backed Redis with the commands the app uses. TTLs are not simulated. */
 function fakeRedis() {
   const store = new Map<string, string>();
-  const sets = new Map<string, Set<string>>();
-  const sadd = (key: string, member: string) => {
-    const set = sets.get(key) ?? new Set<string>();
-    sets.set(key, set);
-    const added = set.has(member) ? 0 : 1;
-    set.add(member);
-    return added;
-  };
   const removeKeys = (keys: string[]) =>
-    keys.filter((key) => store.delete(key) || sets.delete(key)).length;
+    keys.filter((key) => store.delete(key)).length;
   const incr = (key: string) => {
     const next = Number(store.get(key) ?? '0') + 1;
     store.set(key, String(next));
@@ -92,7 +84,6 @@ function fakeRedis() {
   };
   return {
     store,
-    sets,
     status: 'ready',
     on: vi.fn(),
     once: vi.fn(),
@@ -104,8 +95,10 @@ function fakeRedis() {
       if (options.includes('NX') && store.has(key)) {
         return Promise.resolve(null);
       }
+      // SET ... GET answers the previous value.
+      const previous = store.get(key) ?? null;
       store.set(key, value);
-      return Promise.resolve('OK');
+      return Promise.resolve(options.includes('GET') ? previous : 'OK');
     }),
     del: vi.fn((...keys: string[]) => Promise.resolve(removeKeys(keys))),
     getdel: vi.fn((key: string) => {
@@ -113,26 +106,39 @@ function fakeRedis() {
       store.delete(key);
       return Promise.resolve(value);
     }),
-    smembers: vi.fn((key: string) =>
-      Promise.resolve([...(sets.get(key) ?? [])]),
-    ),
     eval: vi.fn(
       (script: string, _n: number, key: string, ...args: unknown[]) => {
+        if (script === REVOKE_SESSION_SCRIPT) {
+          const [currentKey, sessionId] = args as string[];
+          store.delete(key);
+          if (store.get(currentKey) === sessionId) store.delete(currentKey);
+          return Promise.resolve(1);
+        }
         if (script === ROTATE_SESSION_SCRIPT) {
-          // Same compare-and-set as the Lua script (KEYS[2] is the index).
-          const [index, userId, hash, next, , sessionId] = args as string[];
+          // Same checks as the Lua script (KEYS[2] is the current session).
+          const [currentKey, userId, hash, next, , sessionId] =
+            args as string[];
+          const active = store.get(currentKey);
+          if (active !== undefined && active !== sessionId) {
+            store.delete(key);
+            return Promise.resolve(0);
+          }
           const current = store.get(key);
-          if (current === undefined) return Promise.resolve(0);
+          if (current === undefined) {
+            store.delete(currentKey);
+            return Promise.resolve(0);
+          }
           const session = JSON.parse(current) as {
             userId: string;
             refreshTokenHash: string;
           };
           if (session.userId !== userId || session.refreshTokenHash !== hash) {
             store.delete(key);
+            store.delete(currentKey);
             return Promise.resolve(-1);
           }
           store.set(key, next);
-          sadd(index, sessionId);
+          store.set(currentKey, sessionId);
           return Promise.resolve(1);
         }
         // Throttler script: [totalHits, ttlMs, isBlocked, blockTtlMs].
@@ -149,10 +155,6 @@ function fakeRedis() {
           chain
         ),
         del: (...keys: string[]) => (ops.push(() => removeKeys(keys)), chain),
-        sadd: (key: string, member: string) => (
-          ops.push(() => sadd(key, member)),
-          chain
-        ),
         exec: () => Promise.resolve(ops.map((op) => [null, op()])),
       };
       return chain;
@@ -187,8 +189,9 @@ describe('Provinces (e2e)', () => {
     await app.close();
   });
 
-  /** An access_token cookie, as set by POST /auth/verify-email. */
+  /** An access_token cookie of the user's current session. */
   const signedIn = async () => {
+    redis.store.set('brightpath:auth:current-session:u-1', 's-1');
     const token = await new JwtService({}).signAsync(
       { sub: 'u-1', sid: 's-1', typ: 'access' },
       {
@@ -830,36 +833,82 @@ describe('Email verification (e2e)', () => {
     );
   });
 
-  it('indexes a session on refresh, so a session opened before the index is revoked too', async () => {
-    const { refresh, sid } = await signUp();
-    const index =
-      'brightpath:auth:user-sessions:019a7d2e-4b1c-7a3f-9e2d-000000000001';
-    // A session opened before the per-user index existed.
-    redis.sets.delete(index);
+  it('keeps a user signed in on one device: signing in elsewhere ends the old session', async () => {
+    const first = await signUp();
+    const me = (access: string) =>
+      request(app.getHttpServer())
+        .get('/api/v1/users/me')
+        .set('Cookie', `access_token=${access}`);
+    await me(first.access).expect(200);
 
-    const res = await refreshWith(refresh).expect(200);
-    expect(redis.sets.get(index)?.has(sid)).toBe(true);
-
-    const emailsBefore = sentEmails.length;
-    await post('forgot-password', { email: profile.email }).expect(200);
-    await vi.waitFor(() => expect(sentEmails).toHaveLength(emailsBefore + 1));
-    const verified = await post('verify-reset-code', {
+    // Sign in on a second device.
+    await post('login', {
       email: profile.email,
-      code: lastCode(),
+      password: profile.password,
     }).expect(200);
-    await request(app.getHttpServer())
-      .post('/api/v1/auth/reset-password')
-      .set(
-        'Cookie',
-        `password_reset_token=${cookiesOf(verified).password_reset_token.value}`,
-      )
-      .send({ newPassword: 'N3wStr0ngPassword' })
-      .expect(200);
+    const second = cookiesOf(
+      await post('verify-login', {
+        email: profile.email,
+        code: lastCode(),
+      }).expect(200),
+    );
 
-    const latest = cookiesOf(res).refresh_token.value;
-    expect((await refreshWith(latest).expect(401)).body.code).toBe(
+    // The first device is signed out at once, without waiting for its
+    // access token to expire.
+    const revoked = await me(first.access).expect(401);
+    expect(revoked.body).toEqual({
+      statusCode: 401,
+      code: 'SESSION_REVOKED',
+      message: 'Signed out: this account signed in on another device',
+    });
+    expect(redis.store.has(`brightpath:auth:session:${first.sid}`)).toBe(false);
+    expect((await refreshWith(first.refresh).expect(401)).body.code).toBe(
       'REFRESH_TOKEN_INVALID',
     );
+
+    // The second device keeps working, refresh included.
+    await me(second.access_token.value).expect(200);
+    const refreshed = cookiesOf(
+      await refreshWith(second.refresh_token.value).expect(200),
+    );
+    await me(refreshed.access_token.value).expect(200);
+  });
+
+  it('adopts a session opened before single sessions on its next refresh', async () => {
+    const { access, refresh } = await signUp();
+    const currentKey =
+      'brightpath:auth:current-session:019a7d2e-4b1c-7a3f-9e2d-000000000001';
+    const me = (token: string) =>
+      request(app.getHttpServer())
+        .get('/api/v1/users/me')
+        .set('Cookie', `access_token=${token}`);
+    // A session opened before the current-session key existed.
+    redis.store.delete(currentKey);
+
+    // Told to refresh, not signed out.
+    expect((await me(access).expect(401)).body.code).toBe(
+      'ACCESS_TOKEN_EXPIRED',
+    );
+    const refreshed = cookiesOf(await refreshWith(refresh).expect(200));
+    await me(refreshed.access_token.value).expect(200);
+    expect(redis.store.has(currentKey)).toBe(true);
+  });
+
+  it('ends the access tokens of a session whose refresh token was reused', async () => {
+    const { refresh } = await signUp();
+    const me = (token: string) =>
+      request(app.getHttpServer())
+        .get('/api/v1/users/me')
+        .set('Cookie', `access_token=${token}`);
+    const rotated = cookiesOf(await refreshWith(refresh).expect(200));
+    await me(rotated.access_token.value).expect(200);
+
+    // The old refresh token comes back: it was stolen.
+    await refreshWith(refresh).expect(401);
+    expect((await me(rotated.access_token.value).expect(401)).body.code).toBe(
+      'ACCESS_TOKEN_EXPIRED',
+    );
+    await refreshWith(rotated.refresh_token.value).expect(401);
   });
 
   it("does not let another IP's failures stop a user from resetting", async () => {
