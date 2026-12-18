@@ -3,6 +3,7 @@ import {
   Controller,
   HttpCode,
   HttpStatus,
+  Ip,
   Post,
   UseGuards,
   UseInterceptors,
@@ -270,7 +271,7 @@ export class AuthController {
   @ApiOperation({
     summary: 'Password reset, step 1: email a reset code',
     description:
-      'Emails a 6-digit reset code, valid for 10 minutes, to an active account. Always answers the same way, whether or not the account exists, so the email is sent in the background. At most one code per minute and 5 per hour; requests over those limits are ignored silently.',
+      'Emails a 6-digit reset code, valid for 10 minutes, to an active account. Always answers the same way, whether or not the account exists, so the email is sent in the background. At most one code per minute; 5 per hour from one IP address and 20 per hour in all. Requests over those limits are ignored silently.',
   })
   @ApiOkResponse({ type: MessageResponseDto })
   @ApiBadRequestResponse({
@@ -281,8 +282,9 @@ export class AuthController {
   })
   async forgotPassword(
     @Body() dto: ForgotPasswordDto,
+    @Ip() ip: string,
   ): Promise<MessageResponseDto> {
-    await this.authService.forgotPassword(dto);
+    await this.authService.forgotPassword(dto, ip);
     return { message: FORGOT_PASSWORD_MESSAGE };
   }
 
@@ -292,7 +294,7 @@ export class AuthController {
   @UseInterceptors(PasswordResetCookieInterceptor)
   @ApiOperation({
     summary: 'Password reset, step 2: verify the emailed code',
-    description: `Consumes the code and sets the \`${PASSWORD_RESET_COOKIE}\` httpOnly cookie, valid for 10 minutes, for POST /auth/reset-password. The token is never in the body. A code allows 5 attempts and is single-use. A user gets at most 15 attempts per 24 hours across all reset codes.`,
+    description: `Consumes the code and sets the \`${PASSWORD_RESET_COOKIE}\` httpOnly cookie, valid for 10 minutes, for POST /auth/reset-password. The token is never in the body. A code allows 5 attempts and is single-use. Across all reset codes, a user gets at most 15 attempts per 24 hours from one IP address, and 100 in all.`,
   })
   @ApiOkResponse({ type: MessageResponseDto, headers: RESET_COOKIE_HEADERS })
   @ApiBadRequestResponse({
@@ -308,8 +310,9 @@ export class AuthController {
   })
   async verifyResetCode(
     @Body() dto: VerifyResetCodeDto,
+    @Ip() ip: string,
   ): Promise<PasswordResetCookieResult<MessageResponseDto>> {
-    const token = await this.authService.verifyPasswordResetCode(dto);
+    const token = await this.authService.verifyPasswordResetCode(dto, ip);
     return new PasswordResetCookieResult(
       { message: RESET_CODE_VERIFIED_MESSAGE },
       token,
