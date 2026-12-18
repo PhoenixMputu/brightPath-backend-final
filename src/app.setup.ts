@@ -1,9 +1,11 @@
 import { INestApplication, ValidationPipe } from '@nestjs/common';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { HttpAdapterHost } from '@nestjs/core';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import { API_PREFIX } from './common/api-prefix.js';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter.js';
+import type { TrustProxy } from './common/utils/trust-proxy.js';
 
 /** HTTP-level configuration shared by main.ts and the tests. */
 export function configureApp(app: INestApplication) {
@@ -22,4 +24,16 @@ export function configureApp(app: INestApplication) {
   );
   app.useGlobalFilters(new AllExceptionsFilter(app.get(HttpAdapterHost)));
   return app;
+}
+
+/**
+ * Makes `req.ip` the client's IP behind the given proxies, read from
+ * X-Forwarded-For. The per-IP limits (throttler, OTP) rely on it: without it,
+ * behind a proxy every client shares the proxy's IP.
+ */
+export function setTrustProxy(
+  app: NestExpressApplication,
+  trustProxy: TrustProxy,
+): void {
+  app.set('trust proxy', trustProxy);
 }

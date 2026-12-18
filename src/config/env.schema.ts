@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { parseCorsOrigins } from '../common/utils/cors.js';
+import { parseTrustProxy } from '../common/utils/trust-proxy.js';
 
 export const LOG_LEVELS = [
   'fatal',
@@ -62,6 +63,26 @@ export const envSchema = z
         return z.NEVER;
       }
     }),
+
+    /**
+     * Proxies in front of the API, so `req.ip` is the client's IP and not the
+     * proxy's: a number of hops ("1" behind one load balancer) or a list of
+     * addresses and subnets. Defaults to "0" (the API is reached directly).
+     */
+    TRUST_PROXY: z
+      .string()
+      .default('0')
+      .transform((value, ctx) => {
+        try {
+          return parseTrustProxy(value);
+        } catch (err) {
+          ctx.addIssue({
+            code: 'custom',
+            message: err instanceof Error ? err.message : 'Invalid TRUST_PROXY',
+          });
+          return z.NEVER;
+        }
+      }),
 
     /** HMAC secrets for the auth JWTs: at least 32 characters, and distinct. */
     JWT_ACCESS_SECRET: z.string().min(32),

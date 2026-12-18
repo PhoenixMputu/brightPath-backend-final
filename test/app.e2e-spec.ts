@@ -2,6 +2,7 @@ import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import type { App } from 'supertest/types.js';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 
 /**
  * Boots the real AppModule (config validation, logger, filters, throttler,
@@ -24,7 +25,7 @@ Object.assign(process.env, {
 });
 
 const { AppModule } = await import('../src/app.module.js');
-const { configureApp } = await import('../src/app.setup.js');
+const { configureApp, setTrustProxy } = await import('../src/app.setup.js');
 const { PrismaService } = await import('../src/prisma/prisma.service.js');
 const { REDIS_CLIENT } = await import('../src/redis/redis.constants.js');
 const { EmailService, EmailRecipientRejectedError } =
@@ -864,8 +865,9 @@ describe('Email verification (e2e)', () => {
   it("does not let another IP's failures stop a user from resetting", async () => {
     await signUp();
     const userId = users.rows[0].id;
-    // Read the client IP from X-Forwarded-For, as behind a proxy.
-    app.getHttpAdapter().getInstance().set('trust proxy', true);
+    // Behind one load balancer: the client IP is the last X-Forwarded-For
+    // entry.
+    setTrustProxy(app as unknown as NestExpressApplication, 1);
     const from = (ip: string, path: string, body: object) =>
       request(app.getHttpServer())
         .post(`/api/v1/auth/${path}`)

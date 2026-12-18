@@ -21,6 +21,7 @@ describe('validateEnv', () => {
       LOG_LEVEL: 'debug',
       SWAGGER_ENABLED: true,
       CORS_ORIGINS: ['http://localhost:3000', 'https://app.example.com'],
+      TRUST_PROXY: 0,
       JWT_ACCESS_TTL_SECONDS: 900,
       JWT_REFRESH_TTL_SECONDS: 604_800,
     });
@@ -111,6 +112,8 @@ describe('validateEnv', () => {
     ['PROVINCES_CACHE_TTL_SECONDS', '0'],
     ['LOG_LEVEL', 'verbose'],
     ['CORS_ORIGINS', '*'],
+    ['TRUST_PROXY', 'true'],
+    ['TRUST_PROXY', 'not-an-ip'],
     ['RESEND_API_KEY', ''],
   ])('rejects %s=%j', (key, value) => {
     expect(() => validateEnv({ ...valid, [key]: value })).toThrow(
