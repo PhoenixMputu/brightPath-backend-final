@@ -284,6 +284,50 @@ describe('UsersService', () => {
     });
   });
 
+  describe('updatePassword', () => {
+    it('replaces the hash of an active user only', async () => {
+      prisma.user.update.mockResolvedValue({
+        id: 'u-1',
+        ...profile,
+        city,
+        province,
+        status: 'ACTIVE',
+        createdAt: new Date(),
+      });
+
+      const user = await service.updatePassword('u-1', '$argon2id$new');
+      expect(user).toMatchObject({ id: 'u-1', email: profile.email });
+      expect(user).not.toHaveProperty('passwordHash');
+      expect(prisma.user.update).toHaveBeenCalledWith({
+        where: { id: 'u-1', status: 'ACTIVE' },
+        data: { passwordHash: '$argon2id$new' },
+        select: SELECT,
+      });
+    });
+
+    it('returns null when no active user matches', async () => {
+      prisma.user.update.mockRejectedValue(
+        new Prisma.PrismaClientKnownRequestError('Record not found', {
+          code: 'P2025',
+          clientVersion: 'test',
+        }),
+      );
+
+      await expect(
+        service.updatePassword('u-1', '$argon2id$new'),
+      ).resolves.toBeNull();
+    });
+
+    it('rethrows other database errors', async () => {
+      const failure = new Error('connection lost');
+      prisma.user.update.mockRejectedValue(failure);
+
+      await expect(service.updatePassword('u-1', '$argon2id$new')).rejects.toBe(
+        failure,
+      );
+    });
+  });
+
   it('activates a user', async () => {
     prisma.user.update.mockResolvedValue({
       id: 'u-1',

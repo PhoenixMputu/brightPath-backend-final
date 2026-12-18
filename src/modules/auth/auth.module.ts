@@ -7,6 +7,8 @@ import { AuthCookiesInterceptor } from './auth-cookies.interceptor.js';
 import { AuthController } from './auth.controller.js';
 import { AuthService } from './auth.service.js';
 import { OtpService } from './otp.service.js';
+import { PasswordResetCookieInterceptor } from './password-reset-cookie.interceptor.js';
+import { PasswordResetTokenService } from './password-reset-token.service.js';
 import { PasswordService } from './password.service.js';
 import { JwtRefreshGuard } from './guards/jwt-refresh.guard.js';
 import { JwtRefreshStrategy } from './strategies/jwt-refresh.strategy.js';
@@ -29,7 +31,9 @@ import { TokenService } from './token.service.js';
     PasswordService,
     OtpService,
     TokenService,
+    PasswordResetTokenService,
     AuthCookiesInterceptor,
+    PasswordResetCookieInterceptor,
     JwtStrategy,
     JwtRefreshStrategy,
     JwtRefreshGuard,

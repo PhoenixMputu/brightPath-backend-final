@@ -73,6 +73,16 @@ function fakePrisma(rows: Province[]) {
 /** Map-backed Redis with the commands the app uses. TTLs are not simulated. */
 function fakeRedis() {
   const store = new Map<string, string>();
+  const sets = new Map<string, Set<string>>();
+  const sadd = (key: string, member: string) => {
+    const set = sets.get(key) ?? new Set<string>();
+    sets.set(key, set);
+    const added = set.has(member) ? 0 : 1;
+    set.add(member);
+    return added;
+  };
+  const removeKeys = (keys: string[]) =>
+    keys.filter((key) => store.delete(key) || sets.delete(key)).length;
   const incr = (key: string) => {
     const next = Number(store.get(key) ?? '0') + 1;
     store.set(key, String(next));
@@ -80,6 +90,7 @@ function fakeRedis() {
   };
   return {
     store,
+    sets,
     status: 'ready',
     on: vi.fn(),
     once: vi.fn(),
@@ -94,14 +105,20 @@ function fakeRedis() {
       store.set(key, value);
       return Promise.resolve('OK');
     }),
-    del: vi.fn((...keys: string[]) =>
-      Promise.resolve(keys.filter((key) => store.delete(key)).length),
+    del: vi.fn((...keys: string[]) => Promise.resolve(removeKeys(keys))),
+    getdel: vi.fn((key: string) => {
+      const value = store.get(key) ?? null;
+      store.delete(key);
+      return Promise.resolve(value);
+    }),
+    smembers: vi.fn((key: string) =>
+      Promise.resolve([...(sets.get(key) ?? [])]),
     ),
     eval: vi.fn(
       (script: string, _n: number, key: string, ...args: unknown[]) => {
         if (script === ROTATE_SESSION_SCRIPT) {
-          // Same compare-and-set as the Lua script.
-          const [userId, hash, next] = args as [string, string, string];
+          // Same compare-and-set as the Lua script (KEYS[2] is the index).
+          const [index, userId, hash, next, , sessionId] = args as string[];
           const current = store.get(key);
           if (current === undefined) return Promise.resolve(0);
           const session = JSON.parse(current) as {
@@ -113,6 +130,7 @@ function fakeRedis() {
             return Promise.resolve(-1);
           }
           store.set(key, next);
+          sadd(index, sessionId);
           return Promise.resolve(1);
         }
         // Throttler script: [totalHits, ttlMs, isBlocked, blockTtlMs].
@@ -128,8 +146,9 @@ function fakeRedis() {
           ops.push(() => (store.set(key, value), 'OK')),
           chain
         ),
-        del: (...keys: string[]) => (
-          ops.push(() => keys.filter((key) => store.delete(key)).length),
+        del: (...keys: string[]) => (ops.push(() => removeKeys(keys)), chain),
+        sadd: (key: string, member: string) => (
+          ops.push(() => sadd(key, member)),
           chain
         ),
         exec: () => Promise.resolve(ops.map((op) => [null, op()])),
@@ -334,9 +353,26 @@ function fakeUsers(provinces: Province[]) {
       ),
     ),
     update: vi.fn(
-      ({ where, data }: { where: { id: string }; data: Partial<UserRow> }) => {
-        const row = rows.find((r) => r.id === where.id);
-        if (!row) return Promise.reject(new Error('Record not found'));
+      ({
+        where,
+        data,
+      }: {
+        where: { id: string; status?: string };
+        data: Partial<UserRow>;
+      }) => {
+        const row = rows.find(
+          (r) =>
+            r.id === where.id &&
+            (where.status === undefined || r.status === where.status),
+        );
+        if (!row) {
+          return Promise.reject(
+            new Prisma.PrismaClientKnownRequestError('Record not found', {
+              code: 'P2025',
+              clientVersion: 'e2e',
+            }),
+          );
+        }
         Object.assign(row, data);
         return Promise.resolve(withProvince(row));
       },
@@ -690,6 +726,159 @@ describe('Email verification (e2e)', () => {
       'REFRESH_TOKEN_INVALID',
     );
     expect(redis.store.has(`brightpath:auth:session:${sid}`)).toBe(false);
+  });
+
+  it('resets a forgotten password in three steps and signs the user out everywhere', async () => {
+    const before = await signUp();
+    const newPassword = 'N3wStr0ngPassword';
+
+    // Step 1: same answer for an unknown email, and no email is sent.
+    const emailsBefore = sentEmails.length;
+    const unknown = await post('forgot-password', {
+      email: 'nobody@example.com',
+    }).expect(200);
+    const known = await post('forgot-password', {
+      email: ' Victory.DEO@Example.com ',
+    }).expect(200);
+    expect(known.body).toEqual(unknown.body);
+    expect(known.body).toEqual({
+      message:
+        'If this email belongs to an active account, a reset code has been sent.',
+    });
+    // The code is emailed in the background, after the response.
+    await vi.waitFor(() => expect(sentEmails).toHaveLength(emailsBefore + 1));
+    expect(sentEmails.at(-1)?.to).toBe(profile.email);
+    const code = lastCode();
+
+    // Within the cooldown: still 200, but no new email.
+    await post('forgot-password', { email: profile.email }).expect(200);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(sentEmails).toHaveLength(emailsBefore + 1);
+
+    // Step 2: the code is exchanged for the reset cookie.
+    const verified = await post('verify-reset-code', {
+      email: profile.email,
+      code,
+    }).expect(200);
+    expect(verified.body).toEqual({
+      message: 'Code verified. You can now choose a new password.',
+    });
+    const { password_reset_token: reset } = cookiesOf(verified);
+    expect(reset.attributes).toEqual(
+      expect.arrayContaining([
+        'Path=/api/v1/auth/reset-password',
+        'HttpOnly',
+        'Secure',
+        'SameSite=Strict',
+      ]),
+    );
+    expect(verified.text).not.toContain(reset.value);
+    // The code is single-use, and a used code looks like an unknown email.
+    const reusedCode = await post('verify-reset-code', {
+      email: profile.email,
+      code,
+    }).expect(400);
+    const unknownEmail = await post('verify-reset-code', {
+      email: 'nobody@example.com',
+      code,
+    }).expect(400);
+    expect(reusedCode.body).toEqual(unknownEmail.body);
+    expect(reusedCode.body.code).toBe('RESET_CODE_INVALID');
+
+    // Step 3: a weak password is refused and keeps the token usable.
+    const resetWith = (body: object) =>
+      request(app.getHttpServer())
+        .post('/api/v1/auth/reset-password')
+        .set('Cookie', `password_reset_token=${reset.value}`)
+        .send(body);
+    const weak = await resetWith({ newPassword: 'weak' }).expect(400);
+    expect(weak.body.code).toBe('VALIDATION_FAILED');
+
+    const done = await resetWith({ newPassword }).expect(200);
+    expect(done.body).toEqual({
+      message: 'Password reset successfully. Sign in with your new password.',
+    });
+    expect(cookiesOf(done).password_reset_token.value).toBe('');
+    await vi.waitFor(() =>
+      expect(sentEmails.at(-1)?.text).toContain(
+        'password has just been changed',
+      ),
+    );
+
+    // The token is single-use.
+    const replay = await resetWith({ newPassword }).expect(401);
+    expect(replay.body.code).toBe('RESET_TOKEN_INVALID');
+
+    // The session opened before the reset is gone.
+    expect(redis.store.has(`brightpath:auth:session:${before.sid}`)).toBe(
+      false,
+    );
+    expect((await refreshWith(before.refresh).expect(401)).body.code).toBe(
+      'REFRESH_TOKEN_INVALID',
+    );
+
+    // Only the new password signs in.
+    const old = await post('login', {
+      email: profile.email,
+      password: profile.password,
+    }).expect(401);
+    expect(old.body.code).toBe('INVALID_CREDENTIALS');
+    await post('login', { email: profile.email, password: newPassword }).expect(
+      200,
+    );
+  });
+
+  it('indexes a session on refresh, so a session opened before the index is revoked too', async () => {
+    const { refresh, sid } = await signUp();
+    const index =
+      'brightpath:auth:user-sessions:019a7d2e-4b1c-7a3f-9e2d-000000000001';
+    // A session opened before the per-user index existed.
+    redis.sets.delete(index);
+
+    const res = await refreshWith(refresh).expect(200);
+    expect(redis.sets.get(index)?.has(sid)).toBe(true);
+
+    const emailsBefore = sentEmails.length;
+    await post('forgot-password', { email: profile.email }).expect(200);
+    await vi.waitFor(() => expect(sentEmails).toHaveLength(emailsBefore + 1));
+    const verified = await post('verify-reset-code', {
+      email: profile.email,
+      code: lastCode(),
+    }).expect(200);
+    await request(app.getHttpServer())
+      .post('/api/v1/auth/reset-password')
+      .set(
+        'Cookie',
+        `password_reset_token=${cookiesOf(verified).password_reset_token.value}`,
+      )
+      .send({ newPassword: 'N3wStr0ngPassword' })
+      .expect(200);
+
+    const latest = cookiesOf(res).refresh_token.value;
+    expect((await refreshWith(latest).expect(401)).body.code).toBe(
+      'REFRESH_TOKEN_INVALID',
+    );
+  });
+
+  it('refuses to reset without the cookie, and keeps the reset and sign-in codes apart', async () => {
+    await signUp();
+
+    const missing = await post('reset-password', {
+      newPassword: 'N3wStr0ngPassword',
+    }).expect(401);
+    expect(missing.body.code).toBe('RESET_TOKEN_INVALID');
+
+    // A sign-in code cannot be used as a reset code.
+    await post('login', {
+      email: profile.email,
+      password: profile.password,
+    }).expect(200);
+    const rejected = await post('verify-reset-code', {
+      email: profile.email,
+      code: lastCode(),
+    }).expect(400);
+    expect(rejected.body.code).toBe('RESET_CODE_INVALID');
+    expect(rejected.headers['set-cookie']).toBeUndefined();
   });
 
   it('GET /api/v1/users/me answers 401 without the access cookie', async () => {

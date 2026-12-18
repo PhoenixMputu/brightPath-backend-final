@@ -306,6 +306,28 @@ describe('OtpService', () => {
     });
   });
 
+  describe('password-reset purpose', () => {
+    it('keeps reset codes apart from the other codes', async () => {
+      await service.issue('password-reset', 'u-1');
+
+      expect(tx.set).toHaveBeenCalledWith(
+        'brightpath:auth:password-reset-otp:u-1',
+        expect.stringMatching(/^\$argon2id\$/),
+        'EX',
+        OTP_TTL_SECONDS,
+      );
+      expect(tx.set).toHaveBeenCalledWith(
+        'brightpath:auth:password-reset-otp-cooldown:u-1',
+        '1',
+        'EX',
+        OTP_RESEND_COOLDOWN_SECONDS,
+      );
+      const touched = [...tx.set.mock.calls, ...tx.del.mock.calls].flat();
+      expect(touched).not.toContain(KEY);
+      expect(touched).not.toContain('brightpath:auth:login-otp:u-1');
+    });
+  });
+
   describe('login purpose', () => {
     it('keeps sign-in codes apart from registration codes', async () => {
       await service.issue('login', 'u-1');

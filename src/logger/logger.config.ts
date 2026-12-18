@@ -21,12 +21,15 @@ export const HTTP_LOG_IGNORED_PREFIX = `/${API_PREFIX}/health`;
  */
 export const REDACTED_FIELDS = [
   'password',
+  'newPassword',
   'passwordHash',
   'token',
   'accessToken',
   'refreshToken',
   'access_token',
   'refresh_token',
+  'resetToken',
+  'password_reset_token',
   'otp',
   'pin',
   'authorization',
