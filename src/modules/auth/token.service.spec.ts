@@ -8,6 +8,7 @@ import {
   sessionKey,
   type TokenPayload,
   TokenService,
+  userSessionsKey,
 } from './token.service.js';
 
 describe('TokenService', () => {
@@ -18,7 +19,18 @@ describe('TokenService', () => {
     JWT_REFRESH_TTL_SECONDS: 604_800,
   };
   const config = { get: (key: keyof typeof env) => env[key] };
-  const redis = { set: vi.fn(), del: vi.fn(), eval: vi.fn() };
+  const pipeline = {
+    sadd: vi.fn(),
+    expire: vi.fn(),
+    exec: vi.fn(),
+  };
+  const redis = {
+    set: vi.fn(),
+    del: vi.fn(),
+    eval: vi.fn(),
+    smembers: vi.fn(),
+    multi: vi.fn(),
+  };
   const jwt = new JwtService({});
   const service = new TokenService(
     jwt,
@@ -26,7 +38,13 @@ describe('TokenService', () => {
     redis as unknown as Redis,
   );
 
-  beforeEach(() => vi.resetAllMocks());
+  beforeEach(() => {
+    vi.resetAllMocks();
+    redis.multi.mockReturnValue(pipeline);
+    pipeline.sadd.mockReturnValue(pipeline);
+    pipeline.expire.mockReturnValue(pipeline);
+    pipeline.exec.mockResolvedValue([]);
+  });
 
   const verify = (token: string, secret: string) =>
     jwt.verifyAsync<TokenPayload & { iat: number; exp: number; jti: string }>(
@@ -77,6 +95,20 @@ describe('TokenService', () => {
     expect(stored).not.toContain(refreshToken);
   });
 
+  it('indexes the session under its user, for as long as it lives', async () => {
+    const { sessionId } = await service.issue('u-1');
+
+    expect(pipeline.sadd).toHaveBeenCalledWith(
+      userSessionsKey('u-1'),
+      sessionId,
+    );
+    expect(pipeline.expire).toHaveBeenCalledWith(
+      userSessionsKey('u-1'),
+      env.JWT_REFRESH_TTL_SECONDS,
+    );
+    expect(pipeline.exec).toHaveBeenCalled();
+  });
+
   it('returns the lifetimes the cookies must use', async () => {
     await expect(service.issue('u-1')).resolves.toMatchObject({
       accessTtlSeconds: 900,
@@ -109,6 +141,29 @@ describe('TokenService', () => {
     expect(redis.del).toHaveBeenCalledWith('brightpath:auth:session:s-1');
   });
 
+  it('builds the session index key with the shared helper', () => {
+    expect(userSessionsKey('U-1')).toBe('brightpath:auth:user-sessions:u-1');
+  });
+
+  it('revokes every session of a user, and the index with them', async () => {
+    redis.smembers.mockResolvedValue(['s-1', 's-2']);
+
+    await expect(service.revokeAllForUser('u-1')).resolves.toBe(2);
+    expect(redis.smembers).toHaveBeenCalledWith(userSessionsKey('u-1'));
+    expect(redis.del).toHaveBeenCalledWith(
+      userSessionsKey('u-1'),
+      sessionKey('s-1'),
+      sessionKey('s-2'),
+    );
+  });
+
+  it('revokes nothing but the index when the user has no session', async () => {
+    redis.smembers.mockResolvedValue([]);
+
+    await expect(service.revokeAllForUser('u-1')).resolves.toBe(0);
+    expect(redis.del).toHaveBeenCalledWith(userSessionsKey('u-1'));
+  });
+
   describe('rotate', () => {
     const stored = (token: string) =>
       JSON.stringify({
@@ -126,12 +181,14 @@ describe('TokenService', () => {
       expect(tokens.sessionId).toBe('s-1');
       expect(redis.eval).toHaveBeenCalledWith(
         ROTATE_SESSION_SCRIPT,
-        1,
+        2,
         sessionKey('s-1'),
+        userSessionsKey('u-1'),
         'u-1',
         hashRefreshToken('old.refresh'),
         stored(tokens.refreshToken),
         env.JWT_REFRESH_TTL_SECONDS,
+        's-1',
       );
       await expect(
         verify(tokens.accessToken, env.JWT_ACCESS_SECRET),
@@ -182,7 +239,7 @@ describe('TokenService', () => {
       redis.eval.mockResolvedValue(1);
 
       await service.rotate('u-1', sessionId, refreshToken);
-      expect(redis.eval.mock.calls[0].slice(3, 5)).toEqual([
+      expect(redis.eval.mock.calls[0].slice(4, 6)).toEqual([
         issued.userId,
         issued.refreshTokenHash,
       ]);

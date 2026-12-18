@@ -167,6 +167,27 @@ export class UsersService {
     return toUserDto(user);
   }
 
+  /**
+   * Replaces the password hash of an ACTIVE user. Null when the user does not
+   * exist or is no longer active.
+   */
+  async updatePassword(
+    id: string,
+    passwordHash: string,
+  ): Promise<UserDto | null> {
+    try {
+      const user = await this.prisma.user.update({
+        where: { id, status: UserStatus.ACTIVE },
+        data: { passwordHash } satisfies Prisma.UserUpdateInput,
+        select: USER_SELECT,
+      });
+      return toUserDto(user);
+    } catch (err) {
+      if (isRecordNotFoundError(err)) return null;
+      throw err;
+    }
+  }
+
   /** Removes a user, e.g. to roll back a registration that could not finish. */
   async delete(id: string): Promise<void> {
     await this.prisma.user.delete({ where: { id }, select: { id: true } });
@@ -192,6 +213,12 @@ export class UsersService {
     }
     return conflict('USER_ALREADY_EXISTS', 'User already exists');
   }
+}
+
+function isRecordNotFoundError(err: unknown): boolean {
+  return (
+    err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2025'
+  );
 }
 
 function isUniqueConstraintError(err: unknown): boolean {

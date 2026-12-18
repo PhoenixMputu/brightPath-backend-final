@@ -1,3 +1,4 @@
+import { applyDecorators } from '@nestjs/common';
 import { ApiProperty } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
 import {
@@ -21,6 +22,30 @@ const trim = ({ value }: { value: unknown }) =>
 /** Emails are stored trimmed and lowercased (see the User model). */
 export const normalizeEmail = ({ value }: { value: unknown }) =>
   typeof value === 'string' ? value.trim().toLowerCase() : value;
+
+/**
+ * Strength rules of an account password, shared by registration and password
+ * reset. Deliberately not trimmed: leading or trailing spaces are part of it.
+ */
+export function IsAccountPassword(): PropertyDecorator {
+  return applyDecorators(
+    IsString(),
+    MaxLength(PASSWORD_MAX_LENGTH),
+    IsStrongPassword(
+      {
+        minLength: PASSWORD_MIN_LENGTH,
+        minLowercase: 1,
+        minUppercase: 1,
+        minNumbers: 1,
+        minSymbols: 0,
+      },
+      {
+        message:
+          '$property must be at least 8 characters long and contain an uppercase letter, a lowercase letter and a digit',
+      },
+    ),
+  );
+}
 
 /** E.164: "+", a non-zero country code digit, 8 to 15 digits in total. */
 const E164 = /^\+[1-9]\d{7,14}$/;
@@ -92,21 +117,6 @@ export class RegisterDto {
     description:
       'At least 8 characters, with an uppercase letter, a lowercase letter and a digit. Not trimmed.',
   })
-  // Deliberately not trimmed: leading or trailing spaces are part of it.
-  @IsString()
-  @MaxLength(PASSWORD_MAX_LENGTH)
-  @IsStrongPassword(
-    {
-      minLength: PASSWORD_MIN_LENGTH,
-      minLowercase: 1,
-      minUppercase: 1,
-      minNumbers: 1,
-      minSymbols: 0,
-    },
-    {
-      message:
-        'password must be at least 8 characters long and contain an uppercase letter, a lowercase letter and a digit',
-    },
-  )
+  @IsAccountPassword()
   readonly password: string;
 }

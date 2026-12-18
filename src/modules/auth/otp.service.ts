@@ -28,12 +28,13 @@ export type OtpCheck =
  * What a code is for. Each purpose has its own code, attempts, cooldown and
  * limits, so a sign-in code can never verify an email, and the reverse.
  */
-export type OtpPurpose = 'registration' | 'login';
+export type OtpPurpose = 'registration' | 'login' | 'password-reset';
 
 /** Key prefix per purpose. Registration keeps the original key names. */
 const KEY_PREFIX: Record<OtpPurpose, string> = {
   registration: 'otp',
   login: 'login-otp',
+  'password-reset': 'password-reset-otp',
 };
 
 export function otpKey(purpose: OtpPurpose, userId: string): string {
@@ -60,7 +61,7 @@ export function otpResendsKey(purpose: OtpPurpose, userId: string): string {
 }
 
 /**
- * One-time codes, for email verification and sign-in. Only the argon2id hash is stored,
+ * One-time codes, for email verification, sign-in and password reset. Only the argon2id hash is stored,
  * in Redis, with a TTL; issuing a new code replaces the previous one.
  */
 @Injectable()

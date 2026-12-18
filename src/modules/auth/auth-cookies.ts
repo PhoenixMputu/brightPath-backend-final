@@ -22,7 +22,8 @@ export class AuthCookiesResult<T> {
   ) {}
 }
 
-function baseOptions(domain: string | undefined): CookieOptions {
+/** Options shared by every credential cookie this API sets. */
+export function secureCookieOptions(domain: string | undefined): CookieOptions {
   return {
     // Unreadable from JavaScript, so an XSS cannot steal the tokens.
     httpOnly: true,
@@ -42,7 +43,7 @@ export function setAuthCookies(
   tokens: AuthTokens,
   domain: string | undefined,
 ): void {
-  const options = baseOptions(domain);
+  const options = secureCookieOptions(domain);
   res.cookie(ACCESS_TOKEN_COOKIE, tokens.accessToken, {
     ...options,
     path: '/',

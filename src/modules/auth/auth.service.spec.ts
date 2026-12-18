@@ -13,6 +13,7 @@ import {
 import { UsersService } from '../users/users.service.js';
 import { AuthService } from './auth.service.js';
 import { OtpService } from './otp.service.js';
+import { PasswordResetTokenService } from './password-reset-token.service.js';
 import { PasswordService } from './password.service.js';
 import { TokenService } from './token.service.js';
 
@@ -24,6 +25,7 @@ describe('AuthService', () => {
     findCredentialsByEmail: vi.fn(),
     activate: vi.fn(),
     isActive: vi.fn(),
+    updatePassword: vi.fn(),
   };
   const passwordService = {
     hash: vi.fn(),
@@ -40,13 +42,20 @@ describe('AuthService', () => {
     isLocked: vi.fn(),
   };
   const emailService = { send: vi.fn() };
-  const tokenService = { issue: vi.fn(), revoke: vi.fn(), rotate: vi.fn() };
+  const tokenService = {
+    issue: vi.fn(),
+    revoke: vi.fn(),
+    rotate: vi.fn(),
+    revokeAllForUser: vi.fn(),
+  };
+  const passwordResetTokenService = { issue: vi.fn(), consume: vi.fn() };
   const service = new AuthService(
     usersService as unknown as UsersService,
     passwordService as unknown as PasswordService,
     otpService as unknown as OtpService,
     emailService as unknown as EmailService,
     tokenService as unknown as TokenService,
+    passwordResetTokenService as unknown as PasswordResetTokenService,
   );
   const tokens = {
     sessionId: 's-1',
@@ -74,7 +83,7 @@ describe('AuthService', () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
-    for (const level of ['log', 'warn', 'error'] as const) {
+    for (const level of ['log', 'warn', 'error', 'debug'] as const) {
       vi.spyOn(Logger.prototype, level).mockImplementation(() => undefined);
     }
     passwordService.hash.mockResolvedValue('$argon2id$hash');
@@ -801,6 +810,271 @@ describe('AuthService', () => {
       const failure = new Error('ECONNREFUSED');
       tokenService.rotate.mockRejectedValue(failure);
       await expect(service.refresh(session)).rejects.toBe(failure);
+    });
+  });
+
+  describe('forgotPassword', () => {
+    const active = { ...user, status: 'ACTIVE' as const };
+    const dto = { email: profile.email };
+
+    beforeEach(() => {
+      usersService.findByEmail.mockResolvedValue(active);
+      otpService.isLocked.mockResolvedValue(false);
+      otpService.tryStartCooldown.mockResolvedValue(true);
+      otpService.tryCountResend.mockResolvedValue(true);
+      otpService.clearCooldown.mockResolvedValue(undefined);
+    });
+
+    it('emails a reset code to an active account, in the background', async () => {
+      await expect(service.forgotPassword(dto)).resolves.toBeUndefined();
+
+      await vi.waitFor(() => expect(emailService.send).toHaveBeenCalled());
+      expect(otpService.issue).toHaveBeenCalledWith('password-reset', 'u-1');
+      const email = emailService.send.mock.calls[0][0] as {
+        to: string;
+        subject: string;
+        text: string;
+        idempotencyKey: string;
+      };
+      expect(email.to).toBe(profile.email);
+      expect(email.subject).toContain('password reset code');
+      expect(email.text).toContain('042137');
+      expect(email.idempotencyKey).toMatch(/^password-reset-otp\/u-1\//);
+    });
+
+    it('answers before the code is issued or sent', async () => {
+      let release: () => void = () => undefined;
+      otpService.isLocked.mockReturnValue(
+        new Promise((resolve) => {
+          release = () => resolve(false);
+        }),
+      );
+
+      await service.forgotPassword(dto);
+      expect(otpService.issue).not.toHaveBeenCalled();
+      expect(emailService.send).not.toHaveBeenCalled();
+
+      release();
+      await vi.waitFor(() => expect(emailService.send).toHaveBeenCalled());
+    });
+
+    it.each([
+      ['unknown', null],
+      ['inactive', user],
+    ])('silently sends nothing to an %s account', async (_, found) => {
+      usersService.findByEmail.mockResolvedValue(found);
+
+      await expect(service.forgotPassword(dto)).resolves.toBeUndefined();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(otpService.tryStartCooldown).not.toHaveBeenCalled();
+      expect(emailService.send).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['locked', () => otpService.isLocked.mockResolvedValue(true)],
+      [
+        'in the cooldown',
+        () => otpService.tryStartCooldown.mockResolvedValue(false),
+      ],
+      [
+        'over the hourly limit',
+        () => otpService.tryCountResend.mockResolvedValue(false),
+      ],
+    ])('silently sends nothing when the user is %s', async (_, arrange) => {
+      arrange();
+
+      await expect(service.forgotPassword(dto)).resolves.toBeUndefined();
+      await new Promise((resolve) => setImmediate(resolve));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(otpService.issue).not.toHaveBeenCalled();
+      expect(emailService.send).not.toHaveBeenCalled();
+    });
+
+    it('clears the cooldown and logs when the email fails, without failing the request', async () => {
+      emailService.send.mockRejectedValue(new EmailDeliveryError('down'));
+
+      await expect(service.forgotPassword(dto)).resolves.toBeUndefined();
+      await vi.waitFor(() =>
+        expect(otpService.clearCooldown).toHaveBeenCalledWith(
+          'password-reset',
+          'u-1',
+        ),
+      );
+      await vi.waitFor(() =>
+        expect(Logger.prototype.warn).toHaveBeenCalledWith(
+          expect.objectContaining({ userId: 'u-1' }),
+          'Password reset code not sent',
+        ),
+      );
+    });
+  });
+
+  describe('verifyPasswordResetCode', () => {
+    const active = { ...user, status: 'ACTIVE' as const };
+    const dto = { email: profile.email, code: '042137' };
+
+    const errorOf = async () => {
+      const err = (await service
+        .verifyPasswordResetCode(dto)
+        .catch((e: unknown) => e)) as HttpException;
+      return { status: err.getStatus(), body: err.getResponse() };
+    };
+
+    beforeEach(() => {
+      usersService.findByEmail.mockResolvedValue(active);
+      otpService.verify.mockResolvedValue('valid');
+      passwordResetTokenService.issue.mockResolvedValue('reset-token');
+    });
+
+    it('exchanges a valid reset code for a reset token', async () => {
+      await expect(service.verifyPasswordResetCode(dto)).resolves.toBe(
+        'reset-token',
+      );
+      expect(otpService.verify).toHaveBeenCalledWith(
+        'password-reset',
+        'u-1',
+        '042137',
+      );
+      expect(passwordResetTokenService.issue).toHaveBeenCalledWith('u-1');
+    });
+
+    it.each([
+      ['unknown', null],
+      ['inactive', user],
+    ])(
+      'answers 400 RESET_CODE_INVALID for an %s account, after the same hashing work',
+      async (_, found) => {
+        usersService.findByEmail.mockResolvedValue(found);
+
+        await expect(errorOf()).resolves.toMatchObject({
+          status: 400,
+          body: { code: 'RESET_CODE_INVALID' },
+        });
+        expect(passwordService.verifyNothing).toHaveBeenCalledWith('042137');
+        expect(otpService.verify).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['invalid', 'expired', 'too_many_attempts', 'locked'])(
+      'answers %s with the same 400 RESET_CODE_INVALID and issues no token',
+      async (check) => {
+        otpService.verify.mockResolvedValue(check);
+
+        await expect(errorOf()).resolves.toMatchObject({
+          status: 400,
+          body: { code: 'RESET_CODE_INVALID' },
+        });
+        expect(passwordResetTokenService.issue).not.toHaveBeenCalled();
+      },
+    );
+
+    it('answers 503 PASSWORD_RESET_NOT_STARTED when the token cannot be stored', async () => {
+      passwordResetTokenService.issue.mockRejectedValue(new Error('down'));
+
+      await expect(errorOf()).resolves.toMatchObject({
+        status: 503,
+        body: { code: 'PASSWORD_RESET_NOT_STARTED' },
+      });
+    });
+  });
+
+  describe('resetPassword', () => {
+    const active = { ...user, status: 'ACTIVE' as const };
+
+    const errorOf = async (token: string | null) => {
+      const err = (await service
+        .resetPassword(token, 'N3wStr0ngPassword')
+        .catch((e: unknown) => e)) as HttpException;
+      return { status: err.getStatus(), body: err.getResponse() };
+    };
+
+    beforeEach(() => {
+      passwordResetTokenService.consume.mockResolvedValue('u-1');
+      tokenService.revokeAllForUser.mockResolvedValue(2);
+      usersService.updatePassword.mockResolvedValue(active);
+    });
+
+    it('sets the new password hash and signs the user out everywhere', async () => {
+      await expect(
+        service.resetPassword('reset-token', 'N3wStr0ngPassword'),
+      ).resolves.toBeUndefined();
+
+      expect(passwordResetTokenService.consume).toHaveBeenCalledWith(
+        'reset-token',
+      );
+      expect(passwordService.hash).toHaveBeenCalledWith('N3wStr0ngPassword');
+      expect(usersService.updatePassword).toHaveBeenCalledWith(
+        'u-1',
+        '$argon2id$hash',
+      );
+      expect(tokenService.revokeAllForUser).toHaveBeenCalledWith('u-1');
+      expect(otpService.revoke).toHaveBeenCalledWith('login', 'u-1');
+    });
+
+    it('revokes the sessions before changing the password', async () => {
+      await service.resetPassword('reset-token', 'N3wStr0ngPassword');
+
+      expect(
+        tokenService.revokeAllForUser.mock.invocationCallOrder[0],
+      ).toBeLessThan(usersService.updatePassword.mock.invocationCallOrder[0]);
+    });
+
+    it('emails a confirmation of the change', async () => {
+      await service.resetPassword('reset-token', 'N3wStr0ngPassword');
+
+      await vi.waitFor(() => expect(emailService.send).toHaveBeenCalled());
+      const email = emailService.send.mock.calls[0][0] as {
+        to: string;
+        subject: string;
+        text: string;
+      };
+      expect(email.to).toBe(profile.email);
+      expect(email.subject).toContain('has been changed');
+      expect(email.text).not.toContain('N3wStr0ngPassword');
+    });
+
+    it('still succeeds when the confirmation email fails', async () => {
+      emailService.send.mockRejectedValue(new EmailDeliveryError('down'));
+
+      await expect(
+        service.resetPassword('reset-token', 'N3wStr0ngPassword'),
+      ).resolves.toBeUndefined();
+      await vi.waitFor(() =>
+        expect(Logger.prototype.warn).toHaveBeenCalledWith(
+          expect.objectContaining({ userId: 'u-1' }),
+          'Password change email not sent',
+        ),
+      );
+    });
+
+    it('answers 401 RESET_TOKEN_INVALID without a token', async () => {
+      await expect(errorOf(null)).resolves.toMatchObject({
+        status: 401,
+        body: { code: 'RESET_TOKEN_INVALID' },
+      });
+      expect(passwordResetTokenService.consume).not.toHaveBeenCalled();
+      expect(usersService.updatePassword).not.toHaveBeenCalled();
+    });
+
+    it('answers 401 RESET_TOKEN_INVALID for an expired or used token', async () => {
+      passwordResetTokenService.consume.mockResolvedValue(null);
+
+      await expect(errorOf('reset-token')).resolves.toMatchObject({
+        status: 401,
+        body: { code: 'RESET_TOKEN_INVALID' },
+      });
+      expect(tokenService.revokeAllForUser).not.toHaveBeenCalled();
+      expect(usersService.updatePassword).not.toHaveBeenCalled();
+    });
+
+    it('answers 401 RESET_TOKEN_INVALID once the account is no longer active', async () => {
+      usersService.updatePassword.mockResolvedValue(null);
+
+      await expect(errorOf('reset-token')).resolves.toMatchObject({
+        status: 401,
+        body: { code: 'RESET_TOKEN_INVALID' },
+      });
+      expect(emailService.send).not.toHaveBeenCalled();
     });
   });
 });

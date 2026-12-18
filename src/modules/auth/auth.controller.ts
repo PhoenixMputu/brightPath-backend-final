@@ -35,16 +35,27 @@ import {
 import { AuthCookiesInterceptor } from './auth-cookies.interceptor.js';
 import { AuthService } from './auth.service.js';
 import { CurrentRefreshSession } from './decorators/current-refresh-session.decorator.js';
+import { PasswordResetToken } from './decorators/password-reset-token.decorator.js';
+import { ForgotPasswordDto } from './dto/forgot-password.dto.js';
 import { LoginResponseDto } from './dto/login-response.dto.js';
 import { LoginDto } from './dto/login.dto.js';
 import { MessageResponseDto } from './dto/message-response.dto.js';
 import { RegisterResponseDto } from './dto/register-response.dto.js';
 import { RegisterDto } from './dto/register.dto.js';
 import { ResendVerificationCodeDto } from './dto/resend-verification-code.dto.js';
+import { ResetPasswordDto } from './dto/reset-password.dto.js';
 import { VerifyEmailResponseDto } from './dto/verify-email-response.dto.js';
 import { VerifyEmailDto } from './dto/verify-email.dto.js';
 import { VerifyLoginDto } from './dto/verify-login.dto.js';
+import { VerifyResetCodeDto } from './dto/verify-reset-code.dto.js';
 import { JwtRefreshGuard } from './guards/jwt-refresh.guard.js';
+import {
+  PASSWORD_RESET_COOKIE,
+  PASSWORD_RESET_COOKIE_PATH,
+  PasswordResetCookieResult,
+} from './password-reset-cookie.js';
+import { PasswordResetCookieInterceptor } from './password-reset-cookie.interceptor.js';
+import { PASSWORD_RESET_TOKEN_TTL_SECONDS } from './password-reset-token.service.js';
 import type { RefreshSession } from './strategies/jwt-refresh.strategy.js';
 
 export const REGISTER_SUCCESS_MESSAGE =
@@ -58,6 +69,15 @@ export const LOGIN_SUCCESS_MESSAGE = 'Signed in successfully.';
 
 export const REFRESH_SUCCESS_MESSAGE = 'Session refreshed successfully.';
 
+export const FORGOT_PASSWORD_MESSAGE =
+  'If this email belongs to an active account, a reset code has been sent.';
+
+export const RESET_CODE_VERIFIED_MESSAGE =
+  'Code verified. You can now choose a new password.';
+
+export const PASSWORD_RESET_MESSAGE =
+  'Password reset successfully. Sign in with your new password.';
+
 export const RESEND_CODE_MESSAGE =
   'If this email belongs to an unverified account, a new code has been sent.';
 
@@ -65,6 +85,18 @@ export const RESEND_CODE_MESSAGE =
 const AUTH_COOKIE_HEADERS = {
   'Set-Cookie': {
     description: `\`${ACCESS_TOKEN_COOKIE}\` (path /, ${DEFAULT_ACCESS_TTL_SECONDS} s by default) and \`${REFRESH_TOKEN_COOKIE}\` (path ${REFRESH_TOKEN_COOKIE_PATH}, ${DEFAULT_REFRESH_TTL_SECONDS} s by default). Both HttpOnly, Secure, SameSite=Strict.`,
+    schema: { type: 'string' },
+  },
+  'Cache-Control': {
+    description: 'Always `no-store`: the response carries credentials.',
+    schema: { type: 'string', example: 'no-store' },
+  },
+};
+
+/** Response headers of the route that sets the password reset cookie. */
+const RESET_COOKIE_HEADERS = {
+  'Set-Cookie': {
+    description: `\`${PASSWORD_RESET_COOKIE}\` (path ${PASSWORD_RESET_COOKIE_PATH}, ${PASSWORD_RESET_TOKEN_TTL_SECONDS} s, single-use). HttpOnly, Secure, SameSite=Strict.`,
     schema: { type: 'string' },
   },
   'Cache-Control': {
@@ -230,6 +262,86 @@ export class AuthController {
       { message: LOGIN_SUCCESS_MESSAGE, data: user },
       tokens,
     );
+  }
+
+  @Public()
+  @Post('forgot-password')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: 'Password reset, step 1: email a reset code',
+    description:
+      'Emails a 6-digit reset code, valid for 10 minutes, to an active account. Always answers the same way, whether or not the account exists, so the email is sent in the background. At most one code per minute and 5 per hour; requests over those limits are ignored silently.',
+  })
+  @ApiOkResponse({ type: MessageResponseDto })
+  @ApiBadRequestResponse({
+    description: 'Invalid request body. `code` is VALIDATION_FAILED.',
+  })
+  @ApiTooManyRequestsResponse({
+    description: 'Rate limit exceeded. `code` is TOO_MANY_REQUESTS.',
+  })
+  async forgotPassword(
+    @Body() dto: ForgotPasswordDto,
+  ): Promise<MessageResponseDto> {
+    await this.authService.forgotPassword(dto);
+    return { message: FORGOT_PASSWORD_MESSAGE };
+  }
+
+  @Public()
+  @Post('verify-reset-code')
+  @HttpCode(HttpStatus.OK)
+  @UseInterceptors(PasswordResetCookieInterceptor)
+  @ApiOperation({
+    summary: 'Password reset, step 2: verify the emailed code',
+    description: `Consumes the code and sets the \`${PASSWORD_RESET_COOKIE}\` httpOnly cookie, valid for 10 minutes, for POST /auth/reset-password. The token is never in the body. A code allows 5 attempts and is single-use. A user gets at most 15 attempts per 24 hours across all reset codes.`,
+  })
+  @ApiOkResponse({ type: MessageResponseDto, headers: RESET_COOKIE_HEADERS })
+  @ApiBadRequestResponse({
+    description:
+      'Invalid body (`code` VALIDATION_FAILED), or `code` is RESET_CODE_INVALID: the code is wrong, expired, used up, the email is unknown, or the user is locked. One code on purpose, so the answer does not reveal which accounts exist.',
+  })
+  @ApiTooManyRequestsResponse({
+    description: 'Rate limit exceeded. `code` is TOO_MANY_REQUESTS.',
+  })
+  @ApiServiceUnavailableResponse({
+    description:
+      'The code was right but the reset could not continue; request a new code. `code` is PASSWORD_RESET_NOT_STARTED.',
+  })
+  async verifyResetCode(
+    @Body() dto: VerifyResetCodeDto,
+  ): Promise<PasswordResetCookieResult<MessageResponseDto>> {
+    const token = await this.authService.verifyPasswordResetCode(dto);
+    return new PasswordResetCookieResult(
+      { message: RESET_CODE_VERIFIED_MESSAGE },
+      token,
+    );
+  }
+
+  @Public()
+  @Post('reset-password')
+  @HttpCode(HttpStatus.OK)
+  @UseInterceptors(PasswordResetCookieInterceptor)
+  @ApiOperation({
+    summary: 'Password reset, step 3: choose the new password',
+    description: `Reads the \`${PASSWORD_RESET_COOKIE}\` cookie set by POST /auth/verify-reset-code, sets the new password, signs the user out on every device and clears the cookie. No session is opened: sign in again with the new password. Access tokens already issued stay valid until they expire (15 minutes by default).`,
+  })
+  @ApiOkResponse({ type: MessageResponseDto })
+  @ApiBadRequestResponse({
+    description:
+      'The new password is too weak or the body is invalid; the reset token is kept, so retry with another password. `code` is VALIDATION_FAILED.',
+  })
+  @ApiUnauthorizedResponse({
+    description:
+      'Missing, expired or already used reset token: start again from POST /auth/forgot-password. `code` is RESET_TOKEN_INVALID.',
+  })
+  @ApiTooManyRequestsResponse({
+    description: 'Rate limit exceeded. `code` is TOO_MANY_REQUESTS.',
+  })
+  async resetPassword(
+    @PasswordResetToken() resetToken: string | null,
+    @Body() dto: ResetPasswordDto,
+  ): Promise<MessageResponseDto> {
+    await this.authService.resetPassword(resetToken, dto.newPassword);
+    return { message: PASSWORD_RESET_MESSAGE };
   }
 
   // Public for the global access-token guard (the access token is usually

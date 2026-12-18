@@ -18,17 +18,25 @@ import {
 } from '../../integrations/resend/email.service.js';
 import { UserDto } from '../users/dto/user.dto.js';
 import { UsersService } from '../users/users.service.js';
+import { ForgotPasswordDto } from './dto/forgot-password.dto.js';
 import { LoginDto } from './dto/login.dto.js';
 import { RegisterDto } from './dto/register.dto.js';
 import { ResendVerificationCodeDto } from './dto/resend-verification-code.dto.js';
 import { VerifyEmailDto } from './dto/verify-email.dto.js';
 import { VerifyLoginDto } from './dto/verify-login.dto.js';
+import { VerifyResetCodeDto } from './dto/verify-reset-code.dto.js';
 import { type OtpCheck, OtpService } from './otp.service.js';
+import { PasswordResetTokenService } from './password-reset-token.service.js';
 import { PasswordService } from './password.service.js';
 import { refreshTokenInvalid } from './refresh-token-invalid.js';
 import type { RefreshSession } from './strategies/jwt-refresh.strategy.js';
 import { type AuthTokens, TokenService } from './token.service.js';
-import { loginCodeEmail, verificationEmail } from './verification-email.js';
+import {
+  loginCodeEmail,
+  passwordChangedEmail,
+  passwordResetCodeEmail,
+  verificationEmail,
+} from './verification-email.js';
 
 /** A user signed in by a new session. */
 export interface AuthenticatedUser {
@@ -46,6 +54,7 @@ export class AuthService {
     private readonly otpService: OtpService,
     private readonly emailService: EmailService,
     private readonly tokenService: TokenService,
+    private readonly passwordResetTokenService: PasswordResetTokenService,
   ) {}
 
   /**
@@ -227,6 +236,104 @@ export class AuthService {
   }
 
   /**
+   * Password reset, step 1: emails a reset code to an active account.
+   *
+   * Unknown and inactive emails get the same silent success, and so do the
+   * cooldown and the hourly limit: a 429 would reveal that the account exists.
+   * For the same reason everything after the lookup runs once the response is
+   * sent: hashing the code, the Redis round trips and the email call would
+   * make an existing account answer measurably slower than an unknown one.
+   */
+  async forgotPassword(dto: ForgotPasswordDto): Promise<void> {
+    const user = await this.usersService.findByEmail(dto.email);
+    if (!user || user.status !== UserStatus.ACTIVE) return;
+    this.runInBackground(
+      () => this.sendPasswordResetCode(user),
+      { userId: user.id },
+      'Password reset code not sent',
+    );
+  }
+
+  /**
+   * Password reset, step 2: exchanges the emailed code for a single-use reset
+   * token, to be sent with the new password.
+   *
+   * Every failure gets the same 400 RESET_CODE_INVALID, and an unknown or
+   * inactive account costs the same hashing work: telling a missing code
+   * (OTP_EXPIRED) or a lock (429) apart from a wrong one would reveal which
+   * accounts exist, which forgotPassword hides. Attempts are still counted.
+   */
+  async verifyPasswordResetCode(dto: VerifyResetCodeDto): Promise<string> {
+    const user = await this.usersService.findByEmail(dto.email);
+    if (!user || user.status !== UserStatus.ACTIVE) {
+      await this.passwordService.verifyNothing(dto.code);
+      throw resetCodeInvalid();
+    }
+
+    const check = await this.otpService.verify(
+      'password-reset',
+      user.id,
+      dto.code,
+    );
+    if (check !== 'valid') {
+      this.logger.debug({ userId: user.id, check }, 'Reset code refused');
+      throw resetCodeInvalid();
+    }
+
+    try {
+      return await this.passwordResetTokenService.issue(user.id);
+    } catch (err) {
+      this.logger.warn(
+        { err: errorSummary(err), userId: user.id },
+        'Password reset token not issued',
+      );
+      // The code is already consumed: tell the client to ask for a new one.
+      throw passwordResetNotStarted();
+    }
+  }
+
+  /**
+   * Password reset, step 3: sets the new password and signs the user out
+   * everywhere. The user then signs in again with the new password.
+   *
+   * The sessions are revoked before the password changes: if a step fails,
+   * the worst case is a user signed out with their old password, never a
+   * new password with an attacker's session still open.
+   */
+  async resetPassword(
+    resetToken: string | null,
+    newPassword: string,
+  ): Promise<void> {
+    const userId = resetToken
+      ? await this.passwordResetTokenService.consume(resetToken)
+      : null;
+    if (!userId) throw resetTokenInvalid();
+
+    const passwordHash = await this.passwordService.hash(newPassword);
+    const revoked = await this.tokenService.revokeAllForUser(userId);
+    const user = await this.usersService.updatePassword(userId, passwordHash);
+    // Deleted or deactivated since the code was verified.
+    if (!user) throw resetTokenInvalid();
+
+    // A sign-in code asked for with the old password must not outlive it.
+    await this.otpService.revoke('login', userId).catch(() => undefined);
+    this.logger.log({ userId, revokedSessions: revoked }, 'Password reset');
+
+    this.runInBackground(
+      () =>
+        this.emailService
+          .send({
+            to: user.email,
+            ...passwordChangedEmail(user.firstName),
+            idempotencyKey: `password-changed/${userId}/${randomUUID()}`,
+          })
+          .then(() => undefined),
+      { userId },
+      'Password change email not sent',
+    );
+  }
+
+  /**
    * Swaps a verified refresh token for a new pair in the same session.
    *
    * Refused with 401 REFRESH_TOKEN_INVALID when the account is no longer
@@ -316,6 +423,56 @@ export class AuthService {
       idempotencyKey,
     });
     this.logger.log({ userId: user.id }, 'Verification code sent');
+  }
+
+  /**
+   * Sends a reset code unless the user is locked, in the cooldown or over the
+   * hourly limit; those are skipped silently (see forgotPassword).
+   */
+  private async sendPasswordResetCode(user: UserDto): Promise<void> {
+    const userId = user.id;
+    if (
+      (await this.otpService.isLocked('password-reset', userId)) ||
+      !(await this.otpService.tryStartCooldown('password-reset', userId)) ||
+      !(await this.otpService.tryCountResend('password-reset', userId))
+    ) {
+      this.logger.debug({ userId }, 'Password reset code skipped by limits');
+      return;
+    }
+
+    try {
+      const code = await this.otpService.issue('password-reset', userId);
+      await this.emailService.send({
+        to: user.email,
+        ...passwordResetCodeEmail(user.firstName, code),
+        // Each request is a distinct email: Resend answers 409 when a key is
+        // reused with another body.
+        idempotencyKey: `password-reset-otp/${userId}/${randomUUID()}`,
+      });
+    } catch (err) {
+      // Let the user ask again at once.
+      await this.otpService
+        .clearCooldown('password-reset', userId)
+        .catch(() => undefined);
+      throw err;
+    }
+    this.logger.log({ userId }, 'Password reset code sent');
+  }
+
+  /**
+   * Runs work after the response is sent. Failures are logged and never
+   * reach the client, which has already been answered. No queue (BullMQ) on
+   * purpose: one email call does not need one; the cost is that the work is
+   * lost if the process stops before it ends.
+   */
+  private runInBackground(
+    task: () => Promise<void>,
+    context: Record<string, unknown>,
+    failureMessage: string,
+  ): void {
+    void task().catch((err: unknown) => {
+      this.logger.warn({ err: errorSummary(err), ...context }, failureMessage);
+    });
   }
 
   private async rollBack(userId: string, cause: unknown): Promise<void> {
@@ -419,6 +576,30 @@ function sessionNotOpened(): ServiceUnavailableException {
     statusCode: 503,
     code: 'SESSION_NOT_OPENED',
     message: 'Could not sign you in, please request a new verification code',
+  });
+}
+
+function passwordResetNotStarted(): ServiceUnavailableException {
+  return new ServiceUnavailableException({
+    statusCode: 503,
+    code: 'PASSWORD_RESET_NOT_STARTED',
+    message: 'Could not continue the password reset, please request a new code',
+  });
+}
+
+function resetCodeInvalid(): BadRequestException {
+  return new BadRequestException({
+    statusCode: 400,
+    code: 'RESET_CODE_INVALID',
+    message: 'Reset code is invalid or expired, request a new one',
+  });
+}
+
+function resetTokenInvalid(): UnauthorizedException {
+  return new UnauthorizedException({
+    statusCode: 401,
+    code: 'RESET_TOKEN_INVALID',
+    message: 'Password reset has expired or was already used, start again',
   });
 }
 

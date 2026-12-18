@@ -13,16 +13,20 @@ import request from 'supertest';
 import { configureApp } from '../../app.setup.js';
 import {
   AuthController,
+  FORGOT_PASSWORD_MESSAGE,
   LOGIN_CODE_SENT_MESSAGE,
   LOGIN_SUCCESS_MESSAGE,
+  PASSWORD_RESET_MESSAGE,
   REFRESH_SUCCESS_MESSAGE,
   REGISTER_SUCCESS_MESSAGE,
   RESEND_CODE_MESSAGE,
+  RESET_CODE_VERIFIED_MESSAGE,
   VERIFY_EMAIL_SUCCESS_MESSAGE,
 } from './auth.controller.js';
 import { AuthCookiesInterceptor } from './auth-cookies.interceptor.js';
 import { AuthService } from './auth.service.js';
 import { JwtRefreshGuard } from './guards/jwt-refresh.guard.js';
+import { PasswordResetCookieInterceptor } from './password-reset-cookie.interceptor.js';
 
 describe('AuthController', () => {
   let app: INestApplication;
@@ -33,6 +37,9 @@ describe('AuthController', () => {
     login: vi.fn(),
     verifyLogin: vi.fn(),
     refresh: vi.fn(),
+    forgotPassword: vi.fn(),
+    verifyPasswordResetCode: vi.fn(),
+    resetPassword: vi.fn(),
   };
   const refreshSession = {
     userId: 'u-1',
@@ -67,6 +74,7 @@ describe('AuthController', () => {
       providers: [
         { provide: AuthService, useValue: authService },
         AuthCookiesInterceptor,
+        PasswordResetCookieInterceptor,
         { provide: ConfigService, useValue: { get: () => undefined } },
       ],
     })
@@ -500,6 +508,141 @@ describe('AuthController', () => {
       const res = await refresh().expect(401);
       expect(res.body.code).toBe('REFRESH_TOKEN_INVALID');
       expect(res.headers['set-cookie']).toBeUndefined();
+    });
+  });
+
+  describe('POST /auth/forgot-password', () => {
+    const forgot = (body: object) =>
+      request(app.getHttpServer())
+        .post('/api/v1/auth/forgot-password')
+        .send(body);
+
+    it('answers 200 with a generic message and normalizes the email', async () => {
+      authService.forgotPassword.mockResolvedValue(undefined);
+
+      await forgot({ email: ' Victory.DEO@Example.com ' })
+        .expect(200)
+        .expect({ message: FORGOT_PASSWORD_MESSAGE });
+      expect(authService.forgotPassword).toHaveBeenCalledWith({
+        email: profile.email,
+      });
+    });
+
+    it('rejects an invalid email', async () => {
+      const res = await forgot({ email: 'not-an-email' }).expect(400);
+      expect(res.body.code).toBe('VALIDATION_FAILED');
+      expect(authService.forgotPassword).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('POST /auth/verify-reset-code', () => {
+    const verify = (body: object) =>
+      request(app.getHttpServer())
+        .post('/api/v1/auth/verify-reset-code')
+        .send(body);
+    const dto = { email: profile.email, code: '042137' };
+
+    it('sets the reset token as a secure httpOnly cookie, never in the body', async () => {
+      authService.verifyPasswordResetCode.mockResolvedValue('reset-token');
+
+      const res = await verify(dto).expect(200);
+      expect(res.body).toEqual({ message: RESET_CODE_VERIFIED_MESSAGE });
+      expect(JSON.stringify(res.body)).not.toContain('reset-token');
+      const cookie = ([] as string[])
+        .concat(res.headers['set-cookie'] ?? [])
+        .find((line) => line.startsWith('password_reset_token='));
+      expect(cookie).toContain('password_reset_token=reset-token');
+      expect(cookie).toContain('Path=/api/v1/auth/reset-password');
+      expect(cookie).toContain('Max-Age=600');
+      expect(cookie).toContain('HttpOnly');
+      expect(cookie).toContain('Secure');
+      expect(cookie).toContain('SameSite=Strict');
+      expect(res.headers['cache-control']).toBe('no-store');
+    });
+
+    it('rejects a malformed code without calling the service', async () => {
+      const res = await verify({ ...dto, code: '12ab56' }).expect(400);
+      expect(res.body.code).toBe('VALIDATION_FAILED');
+      expect(authService.verifyPasswordResetCode).not.toHaveBeenCalled();
+    });
+
+    it('sets no cookie when the code is refused', async () => {
+      authService.verifyPasswordResetCode.mockRejectedValue(
+        new BadRequestException({
+          statusCode: 400,
+          code: 'OTP_INVALID',
+          message: 'Verification code is invalid',
+        }),
+      );
+
+      const res = await verify(dto).expect(400);
+      expect(res.body.code).toBe('OTP_INVALID');
+      expect(res.headers['set-cookie']).toBeUndefined();
+    });
+  });
+
+  describe('POST /auth/reset-password', () => {
+    const reset = (body: object, cookie?: string) => {
+      const req = request(app.getHttpServer()).post(
+        '/api/v1/auth/reset-password',
+      );
+      return (cookie ? req.set('Cookie', cookie) : req).send(body);
+    };
+
+    it('passes the cookie token and the new password, then clears the cookie', async () => {
+      authService.resetPassword.mockResolvedValue(undefined);
+
+      const res = await reset(
+        { newPassword: ' N3wStr0ngPassword ' },
+        'password_reset_token=reset-token',
+      )
+        .expect(200)
+        .expect({ message: PASSWORD_RESET_MESSAGE });
+      expect(authService.resetPassword).toHaveBeenCalledWith(
+        'reset-token',
+        ' N3wStr0ngPassword ',
+      );
+      const cleared = ([] as string[])
+        .concat(res.headers['set-cookie'] ?? [])
+        .find((line) => line.startsWith('password_reset_token=;'));
+      expect(cleared).toContain('Path=/api/v1/auth/reset-password');
+      expect(cleared).toContain('Expires=Thu, 01 Jan 1970');
+    });
+
+    it('passes null when there is no cookie', async () => {
+      authService.resetPassword.mockResolvedValue(undefined);
+
+      await reset({ newPassword: 'N3wStr0ngPassword' }).expect(200);
+      expect(authService.resetPassword).toHaveBeenCalledWith(
+        null,
+        'N3wStr0ngPassword',
+      );
+    });
+
+    it('rejects a weak password before the token is used', async () => {
+      const res = await reset(
+        { newPassword: 'weak' },
+        'password_reset_token=reset-token',
+      ).expect(400);
+      expect(res.body.code).toBe('VALIDATION_FAILED');
+      expect(JSON.stringify(res.body)).toContain('newPassword must be');
+      expect(authService.resetPassword).not.toHaveBeenCalled();
+      expect(res.headers['set-cookie']).toBeUndefined();
+    });
+
+    it('returns the 401 body produced by the service', async () => {
+      const body = {
+        statusCode: 401,
+        code: 'RESET_TOKEN_INVALID',
+        message: 'Password reset has expired or was already used, start again',
+      };
+      authService.resetPassword.mockRejectedValue(
+        new UnauthorizedException(body),
+      );
+
+      await reset({ newPassword: 'N3wStr0ngPassword' })
+        .expect(401)
+        .expect(body);
     });
   });
 });
