@@ -733,7 +733,7 @@ describe('Email verification (e2e)', () => {
     expect(redis.store.has(`brightpath:auth:session:${sid}`)).toBe(false);
   });
 
-  it('resets a forgotten password in three steps and signs the user out everywhere', async () => {
+  it('resets a forgotten password in three steps, signs out everywhere and signs in here', async () => {
     const before = await signUp();
     const newPassword = 'N3wStr0ngPassword';
 
@@ -800,10 +800,22 @@ describe('Email verification (e2e)', () => {
     expect(weak.body.code).toBe('VALIDATION_FAILED');
 
     const done = await resetWith({ newPassword }).expect(200);
-    expect(done.body).toEqual({
-      message: 'Password reset successfully. Sign in with your new password.',
+    expect(done.body).toMatchObject({
+      message: 'Password reset successfully. You are now signed in.',
+      data: { email: profile.email, status: 'ACTIVE' },
     });
-    expect(cookiesOf(done).password_reset_token.value).toBe('');
+    expect(done.body.data).not.toHaveProperty('passwordHash');
+    const afterReset = cookiesOf(done);
+    expect(afterReset.password_reset_token.value).toBe('');
+    expect(done.text).not.toContain(afterReset.access_token.value);
+    expect(done.text).not.toContain(afterReset.refresh_token.value);
+
+    // The new session works at once, and it is the user's only session.
+    await request(app.getHttpServer())
+      .get('/api/v1/users/me')
+      .set('Cookie', `access_token=${afterReset.access_token.value}`)
+      .expect(200);
+    await refreshWith(afterReset.refresh_token.value).expect(200);
     await vi.waitFor(() =>
       expect(sentEmails.at(-1)?.text).toContain(
         'password has just been changed',

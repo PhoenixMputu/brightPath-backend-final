@@ -82,7 +82,7 @@ export const RESET_CODE_VERIFIED_MESSAGE =
   'Code verified. You can now choose a new password.';
 
 export const PASSWORD_RESET_MESSAGE =
-  'Password reset successfully. Sign in with your new password.';
+  'Password reset successfully. You are now signed in.';
 
 export const RESEND_CODE_MESSAGE =
   'If this email belongs to an unverified account, a new code has been sent.';
@@ -327,12 +327,14 @@ export class AuthController {
   @Public()
   @Post('reset-password')
   @HttpCode(HttpStatus.OK)
-  @UseInterceptors(PasswordResetCookieInterceptor)
+  // Listed first, so it runs last: it clears the reset cookie once the
+  // auth cookies are set.
+  @UseInterceptors(PasswordResetCookieInterceptor, AuthCookiesInterceptor)
   @ApiOperation({
     summary: 'Password reset, step 3: choose the new password',
-    description: `Reads the \`${PASSWORD_RESET_COOKIE}\` cookie set by POST /auth/verify-reset-code, sets the new password, signs the user out on every device and clears the cookie. No session is opened: sign in again with the new password.`,
+    description: `Reads the \`${PASSWORD_RESET_COOKIE}\` cookie set by POST /auth/verify-reset-code, sets the new password, signs the user out on every device, clears the reset cookie and signs the user in here: a new session is opened and its tokens are set as httpOnly cookies, never returned in the body.`,
   })
-  @ApiOkResponse({ type: MessageResponseDto })
+  @ApiOkResponse({ type: LoginResponseDto, headers: AUTH_COOKIE_HEADERS })
   @ApiBadRequestResponse({
     description:
       'The new password is too weak or the body is invalid; the reset token is kept, so retry with another password. `code` is VALIDATION_FAILED.',
@@ -344,12 +346,22 @@ export class AuthController {
   @ApiTooManyRequestsResponse({
     description: 'Rate limit exceeded. `code` is TOO_MANY_REQUESTS.',
   })
+  @ApiServiceUnavailableResponse({
+    description:
+      'The password was changed but the session could not be opened; sign in with the new password. `code` is PASSWORD_RESET_SESSION_NOT_OPENED.',
+  })
   async resetPassword(
     @PasswordResetToken() resetToken: string | null,
     @Body() dto: ResetPasswordDto,
-  ): Promise<MessageResponseDto> {
-    await this.authService.resetPassword(resetToken, dto.newPassword);
-    return { message: PASSWORD_RESET_MESSAGE };
+  ): Promise<AuthCookiesResult<LoginResponseDto>> {
+    const { user, tokens } = await this.authService.resetPassword(
+      resetToken,
+      dto.newPassword,
+    );
+    return new AuthCookiesResult(
+      { message: PASSWORD_RESET_MESSAGE, data: user },
+      tokens,
+    );
   }
 
   // Public for the global access-token guard (the access token is usually

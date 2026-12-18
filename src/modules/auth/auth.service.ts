@@ -311,17 +311,24 @@ export class AuthService {
   }
 
   /**
-   * Password reset, step 3: sets the new password and signs the user out
-   * everywhere. The user then signs in again with the new password.
+   * Password reset, step 3: sets the new password, signs the user out
+   * everywhere, then signs them in here with a new session.
+   *
+   * Signing in needs no other check: the reset code proved control of the
+   * inbox, the same factor the sign-in code checks, and the user has just
+   * chosen the password. If a second factor other than email is ever added,
+   * this must stop opening a session, or a reset would skip that factor.
    *
    * The sessions are revoked before the password changes: if a step fails,
    * the worst case is a user signed out with their old password, never a
-   * new password with an attacker's session still open.
+   * new password with an attacker's session still open. The new session is
+   * opened last, once the password is changed and the old sign-in code
+   * revoked, so no session can outlive the old password.
    */
   async resetPassword(
     resetToken: string | null,
     newPassword: string,
-  ): Promise<void> {
+  ): Promise<AuthenticatedUser> {
     const userId = resetToken
       ? await this.passwordResetTokenService.consume(resetToken)
       : null;
@@ -337,6 +344,7 @@ export class AuthService {
     await this.otpService.revoke('login', userId).catch(() => undefined);
     this.logger.log({ userId, revokedSessions: revoked }, 'Password reset');
 
+    // Sent even if the session cannot be opened next: the password did change.
     this.runInBackground(
       () =>
         this.emailService
@@ -349,6 +357,23 @@ export class AuthService {
       { userId },
       'Password change email not sent',
     );
+
+    let tokens: AuthTokens;
+    try {
+      tokens = await this.tokenService.issue(userId);
+    } catch (err) {
+      this.logger.warn(
+        { err: errorSummary(err), userId },
+        'Session could not be opened after password reset',
+      );
+      // The password is changed: the user signs in with it.
+      throw sessionNotOpenedAfterReset();
+    }
+    this.logger.log(
+      { userId, sessionId: tokens.sessionId },
+      'User signed in after password reset',
+    );
+    return { user, tokens };
   }
 
   /**
@@ -618,6 +643,15 @@ function sessionNotOpened(): ServiceUnavailableException {
     statusCode: 503,
     code: 'SESSION_NOT_OPENED',
     message: 'Could not sign you in, please request a new verification code',
+  });
+}
+
+function sessionNotOpenedAfterReset(): ServiceUnavailableException {
+  return new ServiceUnavailableException({
+    statusCode: 503,
+    code: 'PASSWORD_RESET_SESSION_NOT_OPENED',
+    message:
+      'Your password was changed, but we could not sign you in. Sign in with your new password',
   });
 }
 

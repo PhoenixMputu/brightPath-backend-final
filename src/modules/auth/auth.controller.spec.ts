@@ -644,29 +644,76 @@ describe('AuthController', () => {
       );
       return (cookie ? req.set('Cookie', cookie) : req).send(body);
     };
+    const user = {
+      id: '019a7d2e-4b1c-7a3f-9e2d-1c5b8a6f4e3d',
+      ...profile,
+      status: 'ACTIVE',
+      createdAt: '2026-11-13T15:00:00.000Z',
+    };
+    const tokens = {
+      sessionId: 's-1',
+      accessToken: 'access.jwt.value',
+      refreshToken: 'refresh.jwt.value',
+      accessTtlSeconds: 900,
+      refreshTtlSeconds: 604_800,
+    };
 
-    it('passes the cookie token and the new password, then clears the cookie', async () => {
-      authService.resetPassword.mockResolvedValue(undefined);
+    it('passes the cookie token and the new password, clears the reset cookie and signs in', async () => {
+      authService.resetPassword.mockResolvedValue({ user, tokens });
 
       const res = await reset(
         { newPassword: ' N3wStr0ngPassword ' },
         'password_reset_token=reset-token',
       )
         .expect(200)
-        .expect({ message: PASSWORD_RESET_MESSAGE });
+        .expect({ message: PASSWORD_RESET_MESSAGE, data: user });
       expect(authService.resetPassword).toHaveBeenCalledWith(
         'reset-token',
         ' N3wStr0ngPassword ',
       );
-      const cleared = ([] as string[])
-        .concat(res.headers['set-cookie'] ?? [])
-        .find((line) => line.startsWith('password_reset_token=;'));
+      const cookies = ([] as string[]).concat(res.headers['set-cookie'] ?? []);
+      const cleared = cookies.find((line) =>
+        line.startsWith('password_reset_token=;'),
+      );
       expect(cleared).toContain('Path=/api/v1/auth/reset-password');
       expect(cleared).toContain('Expires=Thu, 01 Jan 1970');
+      expect(cookies).toEqual(
+        expect.arrayContaining([
+          expect.stringMatching(
+            /^access_token=access\.jwt\.value; .*HttpOnly; Secure; SameSite=Strict$/,
+          ),
+          expect.stringMatching(
+            /^refresh_token=refresh\.jwt\.value; .*Path=\/api\/v1\/auth; .*HttpOnly; Secure; SameSite=Strict$/,
+          ),
+        ]),
+      );
+      expect(res.headers['cache-control']).toBe('no-store');
+      expect(res.text).not.toContain(tokens.accessToken);
+      expect(res.text).not.toContain(tokens.refreshToken);
+    });
+
+    it('sets no cookie when the session cannot be opened', async () => {
+      const body = {
+        statusCode: 503,
+        code: 'PASSWORD_RESET_SESSION_NOT_OPENED',
+        message:
+          'Your password was changed, but we could not sign you in. Sign in with your new password',
+      };
+      authService.resetPassword.mockRejectedValue(
+        new ServiceUnavailableException(body),
+      );
+
+      const res = await reset(
+        { newPassword: 'N3wStr0ngPassword' },
+        'password_reset_token=reset-token',
+      )
+        .expect(503)
+        .expect(body);
+      expect(res.headers['set-cookie']).toBeUndefined();
     });
 
     it('passes null when there is no cookie', async () => {
-      authService.resetPassword.mockResolvedValue(undefined);
+      authService.resetPassword.mockResolvedValue({ user, tokens });
 
       await reset({ newPassword: 'N3wStr0ngPassword' }).expect(200);
       expect(authService.resetPassword).toHaveBeenCalledWith(
