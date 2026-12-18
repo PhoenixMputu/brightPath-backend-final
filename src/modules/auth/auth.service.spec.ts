@@ -1038,12 +1038,13 @@ describe('AuthService', () => {
       passwordResetTokenService.consume.mockResolvedValue('u-1');
       tokenService.revokeAllForUser.mockResolvedValue(2);
       usersService.updatePassword.mockResolvedValue(active);
+      tokenService.issue.mockResolvedValue(tokens);
     });
 
-    it('sets the new password hash and signs the user out everywhere', async () => {
+    it('sets the new password hash, signs out everywhere and signs in here', async () => {
       await expect(
         service.resetPassword('reset-token', 'N3wStr0ngPassword'),
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({ user: active, tokens });
 
       expect(passwordResetTokenService.consume).toHaveBeenCalledWith(
         'reset-token',
@@ -1065,6 +1066,36 @@ describe('AuthService', () => {
       ).toBeLessThan(usersService.updatePassword.mock.invocationCallOrder[0]);
     });
 
+    it('opens the new session only once the password and the old sign-in code are gone', async () => {
+      await service.resetPassword('reset-token', 'N3wStr0ngPassword');
+
+      const issuedAt = tokenService.issue.mock.invocationCallOrder[0];
+      expect(tokenService.issue).toHaveBeenCalledWith('u-1');
+      expect(
+        tokenService.revokeAllForUser.mock.invocationCallOrder[0],
+      ).toBeLessThan(issuedAt);
+      expect(
+        usersService.updatePassword.mock.invocationCallOrder[0],
+      ).toBeLessThan(issuedAt);
+      expect(otpService.revoke.mock.invocationCallOrder[0]).toBeLessThan(
+        issuedAt,
+      );
+    });
+
+    it('answers 503 PASSWORD_RESET_SESSION_NOT_OPENED, password changed, when the session cannot be opened', async () => {
+      tokenService.issue.mockRejectedValue(new Error('down'));
+
+      await expect(errorOf('reset-token')).resolves.toMatchObject({
+        status: 503,
+        body: {
+          code: 'PASSWORD_RESET_SESSION_NOT_OPENED',
+          message: expect.stringContaining('Sign in with your new password'),
+        },
+      });
+      expect(usersService.updatePassword).toHaveBeenCalled();
+      await vi.waitFor(() => expect(emailService.send).toHaveBeenCalled());
+    });
+
     it('emails a confirmation of the change', async () => {
       await service.resetPassword('reset-token', 'N3wStr0ngPassword');
 
@@ -1084,7 +1115,7 @@ describe('AuthService', () => {
 
       await expect(
         service.resetPassword('reset-token', 'N3wStr0ngPassword'),
-      ).resolves.toBeUndefined();
+      ).resolves.toEqual({ user: active, tokens });
       await vi.waitFor(() =>
         expect(Logger.prototype.warn).toHaveBeenCalledWith(
           expect.objectContaining({ userId: 'u-1' }),
@@ -1121,6 +1152,7 @@ describe('AuthService', () => {
         body: { code: 'RESET_TOKEN_INVALID' },
       });
       expect(emailService.send).not.toHaveBeenCalled();
+      expect(tokenService.issue).not.toHaveBeenCalled();
     });
   });
 });
