@@ -9,6 +9,7 @@ import { IS_PUBLIC_KEY } from '../decorators/public.decorator.js';
 
 export const UNAUTHENTICATED_CODE = 'UNAUTHENTICATED';
 export const ACCESS_TOKEN_EXPIRED_CODE = 'ACCESS_TOKEN_EXPIRED';
+export const SESSION_REVOKED_CODE = 'SESSION_REVOKED';
 
 /**
  * Global guard (APP_GUARD): every route needs a valid access token, except
@@ -16,7 +17,9 @@ export const ACCESS_TOKEN_EXPIRED_CODE = 'ACCESS_TOKEN_EXPIRED';
  * strategy.
  *
  * Failures answer 401 with a stable code: ACCESS_TOKEN_EXPIRED when the
- * token is only expired (the client should refresh it), UNAUTHENTICATED for
+ * token is only expired (the client should refresh it), SESSION_REVOKED when
+ * the session ended, e.g. the account signed in on another device (the client
+ * must sign in again; refreshing will not help), UNAUTHENTICATED for
  * everything else (missing, malformed, wrong signature, wrong type). The
  * reason is never detailed further, so the answer does not help forge a
  * token.
@@ -42,6 +45,11 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
     info: unknown,
   ): TUser {
     if (!err && user) return user;
+    // The strategy's own answers already carry their code.
+    if (err && hasErrorCode(err)) throw err;
+    // An unexpected error (e.g. Redis down) is not a bad token: let the
+    // filter answer 500 instead of signing the user out.
+    if (err && !(err instanceof UnauthorizedException)) throw err;
 
     const expired = info instanceof Error && info.name === 'TokenExpiredError';
     throw new UnauthorizedException(
@@ -58,4 +66,13 @@ export class JwtAuthGuard extends AuthGuard('jwt') {
           },
     );
   }
+}
+
+function hasErrorCode(err: unknown): err is UnauthorizedException {
+  if (!(err instanceof UnauthorizedException)) return false;
+  const body = err.getResponse();
+  return (
+    typeof body === 'object' &&
+    typeof (body as { code?: unknown }).code === 'string'
+  );
 }

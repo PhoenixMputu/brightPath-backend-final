@@ -32,7 +32,7 @@ export class UsersController {
   @ApiOkResponse({ type: UserResponseDto })
   @ApiUnauthorizedResponse({
     description:
-      'Not signed in. `code` is UNAUTHENTICATED, or ACCESS_TOKEN_EXPIRED when the access token must be refreshed.',
+      'Not signed in. `code` is UNAUTHENTICATED, ACCESS_TOKEN_EXPIRED when the access token must be refreshed, or SESSION_REVOKED when the account signed in on another device (sign in again).',
   })
   @ApiNotFoundResponse({
     description: 'The account no longer exists. `code` is USER_NOT_FOUND.',

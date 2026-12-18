@@ -257,7 +257,7 @@ describe('AuthService', () => {
         usersService.activate.mockRejectedValue(failure);
 
         await expect(service.verifyEmail(input)).rejects.toBe(failure);
-        expect(tokenService.revoke).toHaveBeenCalledWith('s-1');
+        expect(tokenService.revoke).toHaveBeenCalledWith('u-1', 's-1');
       });
 
       it('still reports the activation error, and logs the orphan session, when the revoke fails too', async () => {
@@ -800,7 +800,7 @@ describe('AuthService', () => {
       usersService.isActive.mockResolvedValue(false);
 
       await expect(errorOf()).resolves.toEqual(invalid);
-      expect(tokenService.revoke).toHaveBeenCalledWith('s-1');
+      expect(tokenService.revoke).toHaveBeenCalledWith('u-1', 's-1');
       expect(tokenService.rotate).not.toHaveBeenCalled();
       expect(Logger.prototype.warn).toHaveBeenCalledWith(
         { userId: 'u-1', sessionId: 's-1' },

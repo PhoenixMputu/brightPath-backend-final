@@ -1,8 +1,9 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
 import { Redis } from 'ioredis';
 import { createHash, randomUUID } from 'node:crypto';
+import { errorSummary } from '../../common/utils/error-summary.js';
 import type { Env } from '../../config/env.schema.js';
 import { REDIS_CLIENT } from '../../redis/redis.constants.js';
 import { redisKey } from '../../redis/redis-keys.js';
@@ -36,6 +37,8 @@ export type RotationResult =
   | { status: 'unknown' }
   | { status: 'reused' };
 
+export type SessionStatus = 'current' | 'replaced' | 'none';
+
 /** What Redis keeps per session: never the refresh token itself. */
 interface StoredSession {
   userId: string;
@@ -47,12 +50,12 @@ export function sessionKey(sessionId: string): string {
 }
 
 /**
- * Ids of a user's sessions, so they can all be revoked at once (password
- * reset). It expires with the user's newest session. Ids of sessions that
- * ended earlier may stay in it until then: revoking them is a no-op.
+ * The id of the user's one current session: a user is signed in on a single
+ * device. Opening a session replaces it, which ends the previous one. It
+ * lives as long as the session's refresh token.
  */
-export function userSessionsKey(userId: string): string {
-  return redisKey('auth', 'user-sessions', userId);
+export function currentSessionKey(userId: string): string {
+  return redisKey('auth', 'current-session', userId);
 }
 
 /**
@@ -79,30 +82,58 @@ function serializeSession(userId: string, refreshToken: string): string {
  * `refreshTokenHash` are compared, so adding a field to the session later
  * does not invalidate the sessions already stored.
  *
- * KEYS[1] session key; KEYS[2] the user's session index; ARGV[1] user id;
- * ARGV[2] hash of the presented token; ARGV[3] new session value; ARGV[4] TTL
- * in seconds; ARGV[5] session id. The session is (re)added to the index,
- * which covers sessions opened before the index existed, and the index gets
- * the same TTL, so it outlives the session.
- * Returns 1 rotated, 0 unknown, -1 reused or unreadable (session deleted).
+ * KEYS[1] session key; KEYS[2] the user's current-session key; ARGV[1] user
+ * id; ARGV[2] hash of the presented token; ARGV[3] new session value; ARGV[4]
+ * TTL in seconds; ARGV[5] session id.
+ * Returns 1 rotated, 0 unknown (expired, revoked, or replaced by a sign-in on
+ * another device: the session is deleted), -1 reused or unreadable (session
+ * deleted).
+ *
+ * Whenever this session ends here, it is also cleared as the current one, so
+ * its access tokens stop working at once too. A session with no current one
+ * at all (opened before single sessions existed) is adopted as the current
+ * one when its refresh token checks out.
  *
  * Any mismatch counts as reuse, including a client retrying after a lost
  * response or two tabs refreshing at once: the frontend must run a single
  * refresh at a time.
  */
 export const ROTATE_SESSION_SCRIPT = `
+local active = redis.call('GET', KEYS[2])
+if active and active ~= ARGV[5] then
+  redis.call('DEL', KEYS[1])
+  return 0
+end
 local current = redis.call('GET', KEYS[1])
-if not current then return 0 end
+if not current then
+  if active then redis.call('DEL', KEYS[2]) end
+  return 0
+end
 local ok, session = pcall(cjson.decode, current)
 if not ok or type(session) ~= 'table'
   or session.userId ~= ARGV[1]
   or session.refreshTokenHash ~= ARGV[2] then
   redis.call('DEL', KEYS[1])
+  if active then redis.call('DEL', KEYS[2]) end
   return -1
 end
 redis.call('SET', KEYS[1], ARGV[3], 'EX', ARGV[4])
-redis.call('SADD', KEYS[2], ARGV[5])
-redis.call('EXPIRE', KEYS[2], ARGV[4])
+redis.call('SET', KEYS[2], ARGV[5], 'EX', ARGV[4])
+return 1
+`;
+
+/**
+ * Ends a session, and clears it as the user's current one only if it still
+ * is: a newer session opened meanwhile must not be ended with it.
+ *
+ * KEYS[1] session key; KEYS[2] the user's current-session key; ARGV[1]
+ * session id.
+ */
+export const REVOKE_SESSION_SCRIPT = `
+redis.call('DEL', KEYS[1])
+if redis.call('GET', KEYS[2]) == ARGV[1] then
+  redis.call('DEL', KEYS[2])
+end
 return 1
 `;
 
@@ -110,15 +141,27 @@ return 1
  * Issues and rotates the access and refresh JWTs of a session. The session
  * lives in Redis for as long as its refresh token, so it can be revoked
  * server-side (logout, rotation, reuse) before the token expires.
+ *
+ * A user has one session at a time: opening one ends the previous one, on
+ * whatever device it was. Access tokens are checked against the current
+ * session on every request (see JwtStrategy), so the old device is signed
+ * out at once.
  */
 @Injectable()
 export class TokenService {
+  private readonly logger = new Logger(TokenService.name);
+
   constructor(
     private readonly jwt: JwtService,
     private readonly config: ConfigService<Env, true>,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {}
 
+  /**
+   * Opens a new session and makes it the user's only one. The previous
+   * session stops working at once: it is no longer the current one, and its
+   * data is deleted. When two sign-ins race, the last one wins.
+   */
   async issue(userId: string): Promise<AuthTokens> {
     const tokens = await this.signPair(userId, randomUUID());
     await this.redis.set(
@@ -127,12 +170,25 @@ export class TokenService {
       'EX',
       tokens.refreshTtlSeconds,
     );
-    const index = userSessionsKey(userId);
-    await this.redis
-      .multi()
-      .sadd(index, tokens.sessionId)
-      .expire(index, tokens.refreshTtlSeconds)
-      .exec();
+    // SET ... GET swaps the current session and returns the previous one in
+    // a single atomic step.
+    const previous = await this.redis.set(
+      currentSessionKey(userId),
+      tokens.sessionId,
+      'EX',
+      tokens.refreshTtlSeconds,
+      'GET',
+    );
+    if (previous && previous !== tokens.sessionId) {
+      // Already unusable (no longer current): this only frees the memory, so
+      // a failure must not fail the sign-in. The key expires on its own.
+      await this.redis.del(sessionKey(previous)).catch((err: unknown) => {
+        this.logger.warn(
+          { err: errorSummary(err), userId, sessionId: previous },
+          'Previous session not deleted, left to expire',
+        );
+      });
+    }
     return tokens;
   }
 
@@ -142,7 +198,8 @@ export class TokenService {
    * a full refresh lifetime again (sliding session).
    *
    * The token must already be verified (signature, expiry, `typ`) by the
-   * refresh strategy; this checks it is still the session's current one.
+   * refresh strategy; this checks it is still the session's current one,
+   * and that the session is still the user's current one.
    */
   async rotate(
     userId: string,
@@ -154,7 +211,7 @@ export class TokenService {
       ROTATE_SESSION_SCRIPT,
       2,
       sessionKey(sessionId),
-      userSessionsKey(userId),
+      currentSessionKey(userId),
       userId,
       hashRefreshToken(presentedRefreshToken),
       serializeSession(userId, tokens.refreshToken),
@@ -166,21 +223,46 @@ export class TokenService {
     return { status: 'unknown' };
   }
 
-  /** Ends a session: its refresh token can no longer be used. */
-  async revoke(sessionId: string): Promise<void> {
-    await this.redis.del(sessionKey(sessionId));
+  /**
+   * Whether `sessionId` is the user's current session:
+   * - `current`: it is;
+   * - `replaced`: another session is, i.e. the user signed in elsewhere;
+   * - `none`: the user has no current session (signed out, reset, or a
+   *   session from before single sessions: a refresh adopts it if valid).
+   */
+  async sessionStatus(
+    userId: string,
+    sessionId: string,
+  ): Promise<SessionStatus> {
+    const current = await this.redis.get(currentSessionKey(userId));
+    if (current === null) return 'none';
+    return current === sessionId ? 'current' : 'replaced';
+  }
+
+  /** Ends a session: neither its access nor its refresh token work any more. */
+  async revoke(userId: string, sessionId: string): Promise<void> {
+    await this.redis.eval(
+      REVOKE_SESSION_SCRIPT,
+      2,
+      sessionKey(sessionId),
+      currentSessionKey(userId),
+      sessionId,
+    );
   }
 
   /**
-   * Ends every session of the user, e.g. after a password reset. A session
-   * opened between the read and the delete would survive, which is accepted:
-   * opening one needs a code sent to the user's own email.
+   * Ends the user's session, whatever device it is on, e.g. after a password
+   * reset. Returns how many sessions were ended (0 or 1).
+   *
+   * A sign-in that completes right after this call opens a new session that
+   * survives, which is accepted: it needs a code sent to the user's own
+   * email.
    */
   async revokeAllForUser(userId: string): Promise<number> {
-    const index = userSessionsKey(userId);
-    const sessionIds = await this.redis.smembers(index);
-    await this.redis.del(index, ...sessionIds.map(sessionKey));
-    return sessionIds.length;
+    const sessionId = await this.redis.getdel(currentSessionKey(userId));
+    if (!sessionId) return 0;
+    await this.redis.del(sessionKey(sessionId));
+    return 1;
   }
 
   private async signPair(

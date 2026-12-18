@@ -362,7 +362,7 @@ export class AuthService {
     const { userId, sessionId, refreshToken } = session;
 
     if (!(await this.usersService.isActive(userId))) {
-      await this.tokenService.revoke(sessionId);
+      await this.tokenService.revoke(userId, sessionId);
       this.logger.warn(
         { userId, sessionId },
         'Refresh refused, account not active',
@@ -422,12 +422,18 @@ export class AuthService {
       );
       return { user, tokens };
     } catch (err) {
-      await this.tokenService.revoke(tokens.sessionId).catch((revokeErr) => {
-        this.logger.error(
-          { err: errorSummary(revokeErr), userId, sessionId: tokens.sessionId },
-          'Session revoke failed, orphan session left until it expires',
-        );
-      });
+      await this.tokenService
+        .revoke(userId, tokens.sessionId)
+        .catch((revokeErr) => {
+          this.logger.error(
+            {
+              err: errorSummary(revokeErr),
+              userId,
+              sessionId: tokens.sessionId,
+            },
+            'Session revoke failed, orphan session left until it expires',
+          );
+        });
       throw err;
     }
   }

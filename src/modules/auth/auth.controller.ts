@@ -144,7 +144,7 @@ export class AuthController {
   @ApiOperation({
     summary: 'Verify the email with the code sent at registration',
     description:
-      'Activates the account and signs the user in: the tokens are set as httpOnly cookies, never returned in the body. A code allows 5 attempts and is single-use. A user gets at most 15 attempts per 24 hours across all codes.',
+      'Activates the account and signs the user in: the tokens are set as httpOnly cookies, never returned in the body. A user has one session at a time: opening one signs out any other device. A code allows 5 attempts and is single-use. A user gets at most 15 attempts per 24 hours across all codes.',
   })
   @ApiOkResponse({
     type: VerifyEmailResponseDto,
@@ -240,7 +240,7 @@ export class AuthController {
   @ApiOperation({
     summary: 'Sign in, step 2: exchange the emailed code for a session',
     description:
-      'Opens a new session: the tokens are set as httpOnly cookies, never returned in the body. A code allows 5 attempts and is single-use. A user gets at most 15 attempts per 24 hours across all sign-in codes.',
+      'Opens a new session: the tokens are set as httpOnly cookies, never returned in the body. A user has one session at a time: the session of any other device ends at once (its requests answer 401 SESSION_REVOKED). A code allows 5 attempts and is single-use. A user gets at most 15 attempts per 24 hours across all sign-in codes.',
   })
   @ApiOkResponse({ type: LoginResponseDto, headers: AUTH_COOKIE_HEADERS })
   @ApiBadRequestResponse({
@@ -325,7 +325,7 @@ export class AuthController {
   @UseInterceptors(PasswordResetCookieInterceptor)
   @ApiOperation({
     summary: 'Password reset, step 3: choose the new password',
-    description: `Reads the \`${PASSWORD_RESET_COOKIE}\` cookie set by POST /auth/verify-reset-code, sets the new password, signs the user out on every device and clears the cookie. No session is opened: sign in again with the new password. Access tokens already issued stay valid until they expire (15 minutes by default).`,
+    description: `Reads the \`${PASSWORD_RESET_COOKIE}\` cookie set by POST /auth/verify-reset-code, sets the new password, signs the user out on every device and clears the cookie. No session is opened: sign in again with the new password.`,
   })
   @ApiOkResponse({ type: MessageResponseDto })
   @ApiBadRequestResponse({
@@ -361,7 +361,7 @@ export class AuthController {
   @ApiOkResponse({ type: MessageResponseDto, headers: AUTH_COOKIE_HEADERS })
   @ApiUnauthorizedResponse({
     description:
-      'Missing, expired, invalid, revoked or reused refresh token, or the account is no longer active: sign in again. `code` is REFRESH_TOKEN_INVALID.',
+      'Missing, expired, invalid, revoked or reused refresh token, the account signed in on another device, or the account is no longer active: sign in again. `code` is REFRESH_TOKEN_INVALID.',
   })
   @ApiTooManyRequestsResponse({
     description: 'Rate limit exceeded. `code` is TOO_MANY_REQUESTS.',

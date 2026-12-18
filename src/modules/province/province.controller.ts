@@ -31,7 +31,7 @@ export class ProvinceController {
   @ApiBadRequestResponse({ description: 'Invalid request body.' })
   @ApiUnauthorizedResponse({
     description:
-      'Not signed in. `code` is UNAUTHENTICATED, or ACCESS_TOKEN_EXPIRED when the access token must be refreshed.',
+      'Not signed in. `code` is UNAUTHENTICATED, ACCESS_TOKEN_EXPIRED when the access token must be refreshed, or SESSION_REVOKED when the account signed in on another device (sign in again).',
   })
   @ApiTooManyRequestsResponse({
     description: 'Rate limit exceeded. `code` is TOO_MANY_REQUESTS.',
