@@ -17,6 +17,7 @@ import {
   EmailService,
 } from '../../integrations/resend/email.service.js';
 import { UserDto } from '../users/dto/user.dto.js';
+import type { SessionCookies } from './auth-cookies.js';
 import { UsersService } from '../users/users.service.js';
 import { ForgotPasswordDto } from './dto/forgot-password.dto.js';
 import { LoginDto } from './dto/login.dto.js';
@@ -348,6 +349,21 @@ export class AuthService {
       { userId },
       'Password change email not sent',
     );
+  }
+
+  /**
+   * Ends the session the cookies belong to. Idempotent: without a token, or
+   * with one of an already ended session, there is nothing to end and it
+   * still succeeds, so the client can always clear its state.
+   *
+   * Only the token's own session ends: a newer session of the same user, on
+   * another device, is left alone.
+   */
+  async logout(cookies: SessionCookies): Promise<void> {
+    const session = await this.tokenService.sessionOf(cookies);
+    if (!session) return;
+    await this.tokenService.revoke(session.userId, session.sessionId);
+    this.logger.log(session, 'Signed out');
   }
 
   /**

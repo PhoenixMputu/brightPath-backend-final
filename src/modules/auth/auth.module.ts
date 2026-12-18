@@ -4,6 +4,7 @@ import { PassportModule } from '@nestjs/passport';
 import { ResendModule } from '../../integrations/resend/resend.module.js';
 import { UsersModule } from '../users/users.module.js';
 import { AuthCookiesInterceptor } from './auth-cookies.interceptor.js';
+import { ClearAuthCookiesInterceptor } from './clear-auth-cookies.interceptor.js';
 import { AuthController } from './auth.controller.js';
 import { AuthService } from './auth.service.js';
 import { OtpService } from './otp.service.js';
@@ -33,6 +34,7 @@ import { TokenService } from './token.service.js';
     TokenService,
     PasswordResetTokenService,
     AuthCookiesInterceptor,
+    ClearAuthCookiesInterceptor,
     PasswordResetCookieInterceptor,
     JwtStrategy,
     JwtRefreshStrategy,

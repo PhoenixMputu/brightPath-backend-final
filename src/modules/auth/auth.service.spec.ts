@@ -49,6 +49,7 @@ describe('AuthService', () => {
     revoke: vi.fn(),
     rotate: vi.fn(),
     revokeAllForUser: vi.fn(),
+    sessionOf: vi.fn(),
   };
   const passwordResetTokenService = { issue: vi.fn(), consume: vi.fn() };
   const service = new AuthService(
@@ -748,6 +749,38 @@ describe('AuthService', () => {
         status: 503,
         body: { code: 'SESSION_NOT_OPENED' },
       });
+    });
+  });
+
+  describe('logout', () => {
+    const cookies = { accessToken: 'a.jwt', refreshToken: 'r.jwt' };
+
+    it('ends the session the cookies belong to', async () => {
+      tokenService.sessionOf.mockResolvedValue({
+        userId: 'u-1',
+        sessionId: 's-1',
+      });
+
+      await service.logout(cookies);
+      expect(tokenService.sessionOf).toHaveBeenCalledWith(cookies);
+      expect(tokenService.revoke).toHaveBeenCalledWith('u-1', 's-1');
+    });
+
+    it('succeeds without ending anything when no token is valid', async () => {
+      tokenService.sessionOf.mockResolvedValue(null);
+
+      await expect(service.logout(cookies)).resolves.toBeUndefined();
+      expect(tokenService.revoke).not.toHaveBeenCalled();
+    });
+
+    it('fails when the session cannot be ended', async () => {
+      tokenService.sessionOf.mockResolvedValue({
+        userId: 'u-1',
+        sessionId: 's-1',
+      });
+      tokenService.revoke.mockRejectedValue(new Error('ECONNREFUSED'));
+
+      await expect(service.logout(cookies)).rejects.toThrow('ECONNREFUSED');
     });
   });
 

@@ -39,6 +39,12 @@ export type RotationResult =
 
 export type SessionStatus = 'current' | 'replaced' | 'none';
 
+/** A session, as named by the claims of one of its tokens. */
+export interface SessionRef {
+  userId: string;
+  sessionId: string;
+}
+
 /** What Redis keeps per session: never the refresh token itself. */
 interface StoredSession {
   userId: string;
@@ -237,6 +243,52 @@ export class TokenService {
     const current = await this.redis.get(currentSessionKey(userId));
     if (current === null) return 'none';
     return current === sessionId ? 'current' : 'replaced';
+  }
+
+  /**
+   * The session one of these tokens belongs to, or null when neither has a
+   * valid signature. The refresh token is tried first, as it outlives the
+   * access token.
+   *
+   * Expiry is ignored on purpose: this is only used to end a session, and a
+   * valid signature already proves the caller held one of its tokens.
+   */
+  async sessionOf(tokens: {
+    accessToken: string | null;
+    refreshToken: string | null;
+  }): Promise<SessionRef | null> {
+    const candidates = [
+      {
+        token: tokens.refreshToken,
+        typ: 'refresh',
+        secret: this.config.get('JWT_REFRESH_SECRET', { infer: true }),
+      },
+      {
+        token: tokens.accessToken,
+        typ: 'access',
+        secret: this.config.get('JWT_ACCESS_SECRET', { infer: true }),
+      },
+    ] as const;
+    for (const { token, typ, secret } of candidates) {
+      if (!token) continue;
+      const payload = await this.jwt
+        .verifyAsync<Record<string, unknown>>(token, {
+          secret,
+          algorithms: ['HS256'],
+          ignoreExpiration: true,
+        })
+        .catch(() => null);
+      if (
+        payload?.typ === typ &&
+        typeof payload.sub === 'string' &&
+        payload.sub.length > 0 &&
+        typeof payload.sid === 'string' &&
+        payload.sid.length > 0
+      ) {
+        return { userId: payload.sub, sessionId: payload.sid };
+      }
+    }
+    return null;
   }
 
   /** Ends a session: neither its access nor its refresh token work any more. */

@@ -32,11 +32,14 @@ import {
   AuthCookiesResult,
   REFRESH_TOKEN_COOKIE,
   REFRESH_TOKEN_COOKIE_PATH,
+  type SessionCookies as SessionCookiesValue,
 } from './auth-cookies.js';
 import { AuthCookiesInterceptor } from './auth-cookies.interceptor.js';
 import { AuthService } from './auth.service.js';
+import { ClearAuthCookiesInterceptor } from './clear-auth-cookies.interceptor.js';
 import { CurrentRefreshSession } from './decorators/current-refresh-session.decorator.js';
 import { PasswordResetToken } from './decorators/password-reset-token.decorator.js';
+import { SessionCookies } from './decorators/session-cookies.decorator.js';
 import { ForgotPasswordDto } from './dto/forgot-password.dto.js';
 import { LoginResponseDto } from './dto/login-response.dto.js';
 import { LoginDto } from './dto/login.dto.js';
@@ -69,6 +72,8 @@ export const LOGIN_CODE_SENT_MESSAGE = 'A sign-in code has been sent by email.';
 export const LOGIN_SUCCESS_MESSAGE = 'Signed in successfully.';
 
 export const REFRESH_SUCCESS_MESSAGE = 'Session refreshed successfully.';
+
+export const LOGOUT_SUCCESS_MESSAGE = 'Signed out successfully.';
 
 export const FORGOT_PASSWORD_MESSAGE =
   'If this email belongs to an active account, a reset code has been sent.';
@@ -371,5 +376,39 @@ export class AuthController {
   ): Promise<AuthCookiesResult<MessageResponseDto>> {
     const tokens = await this.authService.refresh(session);
     return new AuthCookiesResult({ message: REFRESH_SUCCESS_MESSAGE }, tokens);
+  }
+
+  // Public: signing out must work whatever state the tokens are in (expired,
+  // already revoked, or missing). Only the session of a token with a valid
+  // signature is ended.
+  @Public()
+  @Post('logout')
+  @HttpCode(HttpStatus.OK)
+  @UseInterceptors(ClearAuthCookiesInterceptor)
+  @ApiOperation({
+    summary: 'Sign out',
+    description: `Ends the session of the \`${REFRESH_TOKEN_COOKIE}\` cookie, or else of the \`${ACCESS_TOKEN_COOKIE}\` cookie, even if expired, and clears both cookies. Both tokens stop working at once. Always succeeds, even when the session already ended or there is no cookie, so the client can always clear its state. Other sessions are not affected.`,
+  })
+  @ApiOkResponse({
+    type: MessageResponseDto,
+    headers: {
+      'Set-Cookie': {
+        description: `Clears \`${ACCESS_TOKEN_COOKIE}\` (path /) and \`${REFRESH_TOKEN_COOKIE}\` (path ${REFRESH_TOKEN_COOKIE_PATH}).`,
+        schema: { type: 'string' },
+      },
+      'Cache-Control': {
+        description: 'Always `no-store`.',
+        schema: { type: 'string', example: 'no-store' },
+      },
+    },
+  })
+  @ApiTooManyRequestsResponse({
+    description: 'Rate limit exceeded. `code` is TOO_MANY_REQUESTS.',
+  })
+  async logout(
+    @SessionCookies() cookies: SessionCookiesValue,
+  ): Promise<MessageResponseDto> {
+    await this.authService.logout(cookies);
+    return { message: LOGOUT_SUCCESS_MESSAGE };
   }
 }
