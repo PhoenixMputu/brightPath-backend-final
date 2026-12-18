@@ -523,9 +523,10 @@ describe('AuthController', () => {
       await forgot({ email: ' Victory.DEO@Example.com ' })
         .expect(200)
         .expect({ message: FORGOT_PASSWORD_MESSAGE });
-      expect(authService.forgotPassword).toHaveBeenCalledWith({
-        email: profile.email,
-      });
+      expect(authService.forgotPassword).toHaveBeenCalledWith(
+        { email: profile.email },
+        expect.stringMatching(/\S/),
+      );
     });
 
     it('rejects an invalid email', async () => {
@@ -546,6 +547,10 @@ describe('AuthController', () => {
       authService.verifyPasswordResetCode.mockResolvedValue('reset-token');
 
       const res = await verify(dto).expect(200);
+      expect(authService.verifyPasswordResetCode).toHaveBeenCalledWith(
+        dto,
+        expect.stringMatching(/\S/),
+      );
       expect(res.body).toEqual({ message: RESET_CODE_VERIFIED_MESSAGE });
       expect(JSON.stringify(res.body)).not.toContain('reset-token');
       const cookie = ([] as string[])

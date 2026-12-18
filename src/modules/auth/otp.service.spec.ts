@@ -7,6 +7,9 @@ import {
   OTP_RESEND_COOLDOWN_SECONDS,
   OTP_RESEND_WINDOW_SECONDS,
   OTP_TTL_SECONDS,
+  OTP_USER_DAILY_MAX_ATTEMPTS,
+  OTP_USER_MAX_RESENDS,
+  otpClient,
   OtpService,
 } from './otp.service.js';
 import { PasswordService } from './password.service.js';
@@ -303,6 +306,135 @@ describe('OtpService', () => {
     it('can be cleared', async () => {
       await service.clearCooldown('registration', 'u-1');
       expect(redis.del).toHaveBeenCalledWith(COOLDOWN_KEY);
+    });
+  });
+
+  describe('per-client limits', () => {
+    const client = otpClient('203.0.113.7');
+    const CLIENT_DAILY_KEY = `brightpath:auth:password-reset-otp-daily-attempts:u-1:${client}`;
+    const USER_DAILY_KEY =
+      'brightpath:auth:password-reset-otp-daily-attempts:u-1';
+    const CLIENT_RESENDS_KEY = `brightpath:auth:password-reset-otp-resends:u-1:${client}`;
+    const USER_RESENDS_KEY = 'brightpath:auth:password-reset-otp-resends:u-1';
+    const RESET_KEY = 'brightpath:auth:password-reset-otp:u-1';
+    let hash: string;
+
+    beforeAll(async () => {
+      hash = await passwordService.hash('042137');
+    });
+
+    /** This code's attempts, then the client's and the user's daily counts. */
+    const attemptFrom = (n: number, clientDaily: number, userDaily: number) =>
+      tx.exec.mockResolvedValue([
+        [null, n],
+        [null, 1],
+        [null, clientDaily],
+        [null, 1],
+        [null, userDaily],
+        [null, 1],
+      ]);
+
+    it('hashes the IP: the address never reaches a key', () => {
+      expect(client).toMatch(/^[0-9a-f]{16}$/);
+      expect(otpClient('203.0.113.7')).toBe(client);
+      expect(otpClient('203.0.113.8')).not.toBe(client);
+    });
+
+    it("counts an attempt in the client's budget and the user's", async () => {
+      redis.get.mockResolvedValue(hash);
+      attemptFrom(1, 1, 1);
+
+      await expect(
+        service.verify('password-reset', 'u-1', '042137', client),
+      ).resolves.toBe('valid');
+      expect(tx.incr).toHaveBeenCalledWith(CLIENT_DAILY_KEY);
+      expect(tx.incr).toHaveBeenCalledWith(USER_DAILY_KEY);
+      expect(tx.expire).toHaveBeenCalledWith(
+        CLIENT_DAILY_KEY,
+        OTP_DAILY_WINDOW_SECONDS,
+        'NX',
+      );
+    });
+
+    it('stops a client past its share, but keeps the code for the others', async () => {
+      redis.get.mockResolvedValue(hash);
+      attemptFrom(1, OTP_DAILY_MAX_ATTEMPTS + 1, 20);
+
+      await expect(
+        service.verify('password-reset', 'u-1', '042137', client),
+      ).resolves.toBe('locked');
+      expect(redis.del).not.toHaveBeenCalled();
+    });
+
+    it("locks the user and burns the code past the user's cap", async () => {
+      redis.get.mockResolvedValue(hash);
+      attemptFrom(1, 1, OTP_USER_DAILY_MAX_ATTEMPTS + 1);
+
+      await expect(
+        service.verify('password-reset', 'u-1', '042137', client),
+      ).resolves.toBe('locked');
+      expect(redis.del).toHaveBeenCalledWith(
+        RESET_KEY,
+        'brightpath:auth:password-reset-otp-attempts:u-1',
+      );
+    });
+
+    it.each([
+      [null, null, false],
+      [String(OTP_DAILY_MAX_ATTEMPTS), '20', true],
+      ['3', String(OTP_USER_DAILY_MAX_ATTEMPTS), true],
+      ['3', String(OTP_USER_DAILY_MAX_ATTEMPTS - 1), false],
+    ])(
+      'with %s client and %s user attempts, isLocked is %s',
+      async (clientDaily, userDaily, expected) => {
+        redis.get.mockImplementation((key: string) =>
+          Promise.resolve(key === CLIENT_DAILY_KEY ? clientDaily : userDaily),
+        );
+
+        await expect(
+          service.isLocked('password-reset', 'u-1', client),
+        ).resolves.toBe(expected);
+      },
+    );
+
+    it('allows OTP_MAX_RESENDS per client and OTP_USER_MAX_RESENDS per user', async () => {
+      const counts: Record<string, number> = {};
+      tx.incr.mockImplementation((key: string) => {
+        counts[key] = (counts[key] ?? 0) + 1;
+        tx.exec.mockResolvedValueOnce([
+          [null, counts[key]],
+          [null, 1],
+        ]);
+        return tx;
+      });
+
+      const results = [];
+      for (let i = 0; i < OTP_MAX_RESENDS + 1; i++) {
+        results.push(
+          await service.tryCountResend('password-reset', 'u-1', client),
+        );
+      }
+      expect(results.slice(0, OTP_MAX_RESENDS).every(Boolean)).toBe(true);
+      expect(results.at(-1)).toBe(false);
+      // The refused request did not use up the user's limit.
+      expect(counts[CLIENT_RESENDS_KEY]).toBe(OTP_MAX_RESENDS + 1);
+      expect(counts[USER_RESENDS_KEY]).toBe(OTP_MAX_RESENDS);
+    });
+
+    it("refuses a client within its limit once the user's is used up", async () => {
+      tx.exec
+        .mockResolvedValueOnce([
+          [null, 1],
+          [null, 1],
+        ])
+        .mockResolvedValueOnce([
+          [null, OTP_USER_MAX_RESENDS + 1],
+          [null, 1],
+        ]);
+
+      await expect(
+        service.tryCountResend('password-reset', 'u-1', client),
+      ).resolves.toBe(false);
     });
   });
 

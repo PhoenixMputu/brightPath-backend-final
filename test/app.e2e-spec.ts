@@ -34,6 +34,7 @@ const { Prisma } = await import('../src/generated/prisma/client.js');
 const { setupSwagger } = await import('../src/swagger.js');
 const { ROTATE_SESSION_SCRIPT } =
   await import('../src/modules/auth/token.service.js');
+const { otpClient } = await import('../src/modules/auth/otp.service.js');
 
 interface Province {
   id: string;
@@ -858,6 +859,48 @@ describe('Email verification (e2e)', () => {
     expect((await refreshWith(latest).expect(401)).body.code).toBe(
       'REFRESH_TOKEN_INVALID',
     );
+  });
+
+  it("does not let another IP's failures stop a user from resetting", async () => {
+    await signUp();
+    const userId = users.rows[0].id;
+    // Read the client IP from X-Forwarded-For, as behind a proxy.
+    app.getHttpAdapter().getInstance().set('trust proxy', true);
+    const from = (ip: string, path: string, body: object) =>
+      request(app.getHttpServer())
+        .post(`/api/v1/auth/${path}`)
+        .set('X-Forwarded-For', ip)
+        .send(body);
+    const attacker = '198.51.100.9';
+    const victim = '203.0.113.7';
+    // The attacker has used up their daily guesses on this account.
+    redis.store.set(
+      `brightpath:auth:password-reset-otp-daily-attempts:${userId}:${otpClient(attacker)}`,
+      '15',
+    );
+
+    const emailsBefore = sentEmails.length;
+    await from(attacker, 'forgot-password', { email: profile.email }).expect(
+      200,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(sentEmails).toHaveLength(emailsBefore);
+
+    // The user, from their own address, still gets and uses a code.
+    await from(victim, 'forgot-password', { email: profile.email }).expect(200);
+    await vi.waitFor(() => expect(sentEmails).toHaveLength(emailsBefore + 1));
+    const code = lastCode();
+    const wrong = code === '000000' ? '111111' : '000000';
+
+    // A locked-out attacker's guess neither counts nor burns the code.
+    await from(attacker, 'verify-reset-code', {
+      email: profile.email,
+      code: wrong,
+    }).expect(400);
+    await from(victim, 'verify-reset-code', {
+      email: profile.email,
+      code,
+    }).expect(200);
   });
 
   it('refuses to reset without the cookie, and keeps the reset and sign-in codes apart', async () => {

@@ -12,10 +12,12 @@ import {
 } from '../../integrations/resend/email.service.js';
 import { UsersService } from '../users/users.service.js';
 import { AuthService } from './auth.service.js';
-import { OtpService } from './otp.service.js';
+import { otpClient, OtpService } from './otp.service.js';
 import { PasswordResetTokenService } from './password-reset-token.service.js';
 import { PasswordService } from './password.service.js';
 import { TokenService } from './token.service.js';
+
+const IP = '203.0.113.7';
 
 describe('AuthService', () => {
   const usersService = {
@@ -826,10 +828,20 @@ describe('AuthService', () => {
     });
 
     it('emails a reset code to an active account, in the background', async () => {
-      await expect(service.forgotPassword(dto)).resolves.toBeUndefined();
+      await expect(service.forgotPassword(dto, IP)).resolves.toBeUndefined();
 
       await vi.waitFor(() => expect(emailService.send).toHaveBeenCalled());
       expect(otpService.issue).toHaveBeenCalledWith('password-reset', 'u-1');
+      expect(otpService.isLocked).toHaveBeenCalledWith(
+        'password-reset',
+        'u-1',
+        otpClient(IP),
+      );
+      expect(otpService.tryCountResend).toHaveBeenCalledWith(
+        'password-reset',
+        'u-1',
+        otpClient(IP),
+      );
       const email = emailService.send.mock.calls[0][0] as {
         to: string;
         subject: string;
@@ -850,7 +862,7 @@ describe('AuthService', () => {
         }),
       );
 
-      await service.forgotPassword(dto);
+      await service.forgotPassword(dto, IP);
       expect(otpService.issue).not.toHaveBeenCalled();
       expect(emailService.send).not.toHaveBeenCalled();
 
@@ -864,7 +876,7 @@ describe('AuthService', () => {
     ])('silently sends nothing to an %s account', async (_, found) => {
       usersService.findByEmail.mockResolvedValue(found);
 
-      await expect(service.forgotPassword(dto)).resolves.toBeUndefined();
+      await expect(service.forgotPassword(dto, IP)).resolves.toBeUndefined();
       await new Promise((resolve) => setImmediate(resolve));
       expect(otpService.tryStartCooldown).not.toHaveBeenCalled();
       expect(emailService.send).not.toHaveBeenCalled();
@@ -883,7 +895,7 @@ describe('AuthService', () => {
     ])('silently sends nothing when the user is %s', async (_, arrange) => {
       arrange();
 
-      await expect(service.forgotPassword(dto)).resolves.toBeUndefined();
+      await expect(service.forgotPassword(dto, IP)).resolves.toBeUndefined();
       await new Promise((resolve) => setImmediate(resolve));
       await new Promise((resolve) => setImmediate(resolve));
       expect(otpService.issue).not.toHaveBeenCalled();
@@ -893,7 +905,7 @@ describe('AuthService', () => {
     it('clears the cooldown and logs when the email fails, without failing the request', async () => {
       emailService.send.mockRejectedValue(new EmailDeliveryError('down'));
 
-      await expect(service.forgotPassword(dto)).resolves.toBeUndefined();
+      await expect(service.forgotPassword(dto, IP)).resolves.toBeUndefined();
       await vi.waitFor(() =>
         expect(otpService.clearCooldown).toHaveBeenCalledWith(
           'password-reset',
@@ -915,7 +927,7 @@ describe('AuthService', () => {
 
     const errorOf = async () => {
       const err = (await service
-        .verifyPasswordResetCode(dto)
+        .verifyPasswordResetCode(dto, IP)
         .catch((e: unknown) => e)) as HttpException;
       return { status: err.getStatus(), body: err.getResponse() };
     };
@@ -927,13 +939,14 @@ describe('AuthService', () => {
     });
 
     it('exchanges a valid reset code for a reset token', async () => {
-      await expect(service.verifyPasswordResetCode(dto)).resolves.toBe(
+      await expect(service.verifyPasswordResetCode(dto, IP)).resolves.toBe(
         'reset-token',
       );
       expect(otpService.verify).toHaveBeenCalledWith(
         'password-reset',
         'u-1',
         '042137',
+        otpClient(IP),
       );
       expect(passwordResetTokenService.issue).toHaveBeenCalledWith('u-1');
     });

@@ -25,7 +25,12 @@ import { ResendVerificationCodeDto } from './dto/resend-verification-code.dto.js
 import { VerifyEmailDto } from './dto/verify-email.dto.js';
 import { VerifyLoginDto } from './dto/verify-login.dto.js';
 import { VerifyResetCodeDto } from './dto/verify-reset-code.dto.js';
-import { type OtpCheck, OtpService } from './otp.service.js';
+import {
+  type OtpCheck,
+  type OtpClient,
+  otpClient,
+  OtpService,
+} from './otp.service.js';
 import { PasswordResetTokenService } from './password-reset-token.service.js';
 import { PasswordService } from './password.service.js';
 import { refreshTokenInvalid } from './refresh-token-invalid.js';
@@ -243,12 +248,19 @@ export class AuthService {
    * For the same reason everything after the lookup runs once the response is
    * sent: hashing the code, the Redis round trips and the email call would
    * make an existing account answer measurably slower than an unknown one.
+   *
+   * The limits are counted per client IP as well as per user, so someone
+   * else's requests or wrong codes cannot stop the user from resetting.
    */
-  async forgotPassword(dto: ForgotPasswordDto): Promise<void> {
+  async forgotPassword(
+    dto: ForgotPasswordDto,
+    clientIp: string,
+  ): Promise<void> {
     const user = await this.usersService.findByEmail(dto.email);
     if (!user || user.status !== UserStatus.ACTIVE) return;
+    const client = otpClient(clientIp);
     this.runInBackground(
-      () => this.sendPasswordResetCode(user),
+      () => this.sendPasswordResetCode(user, client),
       { userId: user.id },
       'Password reset code not sent',
     );
@@ -261,9 +273,13 @@ export class AuthService {
    * Every failure gets the same 400 RESET_CODE_INVALID, and an unknown or
    * inactive account costs the same hashing work: telling a missing code
    * (OTP_EXPIRED) or a lock (429) apart from a wrong one would reveal which
-   * accounts exist, which forgotPassword hides. Attempts are still counted.
+   * accounts exist, which forgotPassword hides. Attempts are still counted,
+   * per client IP and per user (see forgotPassword).
    */
-  async verifyPasswordResetCode(dto: VerifyResetCodeDto): Promise<string> {
+  async verifyPasswordResetCode(
+    dto: VerifyResetCodeDto,
+    clientIp: string,
+  ): Promise<string> {
     const user = await this.usersService.findByEmail(dto.email);
     if (!user || user.status !== UserStatus.ACTIVE) {
       await this.passwordService.verifyNothing(dto.code);
@@ -274,6 +290,7 @@ export class AuthService {
       'password-reset',
       user.id,
       dto.code,
+      otpClient(clientIp),
     );
     if (check !== 'valid') {
       this.logger.debug({ userId: user.id, check }, 'Reset code refused');
@@ -429,12 +446,15 @@ export class AuthService {
    * Sends a reset code unless the user is locked, in the cooldown or over the
    * hourly limit; those are skipped silently (see forgotPassword).
    */
-  private async sendPasswordResetCode(user: UserDto): Promise<void> {
+  private async sendPasswordResetCode(
+    user: UserDto,
+    client: OtpClient,
+  ): Promise<void> {
     const userId = user.id;
     if (
-      (await this.otpService.isLocked('password-reset', userId)) ||
+      (await this.otpService.isLocked('password-reset', userId, client)) ||
       !(await this.otpService.tryStartCooldown('password-reset', userId)) ||
-      !(await this.otpService.tryCountResend('password-reset', userId))
+      !(await this.otpService.tryCountResend('password-reset', userId, client))
     ) {
       this.logger.debug({ userId }, 'Password reset code skipped by limits');
       return;
